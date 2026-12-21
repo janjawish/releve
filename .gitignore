@@ -4,3 +4,5 @@ __pycache__/
 Releve.zip
 .env
 .claude-progress.md
+/build/
+/dist/

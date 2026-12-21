@@ -5,23 +5,30 @@ import json
 import math
 import os
 import queue
+import shutil
 import subprocess
 import tempfile
 import threading
 import time
 import unicodedata
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
-from scipy.signal import resample_poly
+from asr import BundledEngine
 
-MIN_SECONDS = 8
+RATE = 16000  # What Handy and the voice prints expect.
+BLOCK = .02
+MIN_SECONDS = 3
+BUSY_SECONDS = 8  # Handy reloads its model for every extract: send longer ones while it is behind.
 MAX_SECONDS = 16
 PAUSE_SECONDS = .55
-QUIET_PEAK = 24
-SPEECH_RMS = 120
+LONG_PAUSE = 1.2
+LEAD_SECONDS = .4  # Kept before the first word, so that its attack is not cut.
+MIN_SPEECH = .12
+AUDIO_PREFIX = "Releve-audio-"
+AUDIO_DAYS = 7
 
 
 @dataclass(frozen=True)
@@ -42,6 +49,11 @@ class Clip:
     channels: int
     data: bytes
     speech: float = 0.0
+
+
+def voice_threshold(floor: float) -> float:
+    """Level above which a sound counts as speech, given the background noise."""
+    return min(400, max(30, 3 * floor))
 
 
 @dataclass(frozen=True)
@@ -73,7 +85,7 @@ def fold(text: str) -> str:
 
 
 def speaking_time(lines: list[Line]) -> dict[str, float]:
-    """Voiced seconds per source. Empty unless both sources spoke: one voice alone has no share."""
+    """Voiced seconds per person. Empty unless several spoke: one voice alone has no share."""
     totals: dict[str, float] = {}
     for line in lines:
         totals[line.source] = totals.get(line.source, 0) + line.speech
@@ -185,77 +197,116 @@ def enumerate_devices() -> tuple[list[Device], list[Device], int | None, int | N
 
 
 class Segmenter:
-    """Keep contiguous PCM for each channel; cut on a pause or the hard limit."""
+    """Cut one source into extracts: start just before a voice, end on a pause or the hard limit."""
     def __init__(self, device: Device):
         self.device = device
-        self.parts: list[bytes] = []
-        self.frames = 0
-        self.quiet = 0.0
-        self.rms = 0.0
-        self.speech = 0.0
+        self.parts: list[tuple[bytes, float, float, float]] = []  # PCM, seconds, level, voiced seconds.
         self.start = 0.0
         self.end = 0.0
+        self.rms = 0.0
+        self.floor: float | None = None
+        self.quiet = 0.0
+        self.speech = 0.0
 
-    def push(self, data: bytes, end: float) -> list[Clip]:
-        if not data:
-            return []
+    def push(self, data: bytes, end: float, busy=False) -> list[Clip]:
         d = self.device
         frames = len(data) // (2 * d.channels)
-        duration = frames / d.rate
-        if frames == 0:
+        if not frames:
             return []
+        duration = frames / d.rate
         start = max(0.0, end - duration)
         clips = []
         # WASAPI loopback can stop supplying samples when playback is silent.
-        if self.parts and start - self.end > 0.8:
-            if clip := self.flush():
-                clips.append(clip)
+        if self.parts and start - self.end > .8:
+            clips += self.flush()
         if not self.parts:
             self.start = start
-        self.parts.append(data)
-        self.frames += frames
         self.end = end
         samples = np.frombuffer(data, dtype="<i2").astype(np.float32)
         self.rms = float(np.sqrt(np.mean(samples * samples)))
-        self.quiet = self.quiet + duration if self.rms < SPEECH_RMS else 0
-        if self.rms >= SPEECH_RMS:
-            self.speech += duration
-        seconds = self.frames / d.rate
-        if seconds >= MAX_SECONDS or (seconds >= MIN_SECONDS and self.quiet >= PAUSE_SECONDS):
-            if clip := self.flush():
-                clips.append(clip)
+        # The noise floor follows the quietest sound and slowly rises, so a new fan is learnt within seconds.
+        self.floor = self.rms if self.floor is None else min(self.rms, max(self.floor, 1) * 1.1 ** duration)
+        voiced = duration if self.rms >= voice_threshold(self.floor) else 0.0
+        self.quiet = 0.0 if voiced else self.quiet + duration
+        self.speech += voiced
+        self.parts.append((data, duration, self.rms, voiced))
+        if not self.speech:
+            while self.end - self.start - self.parts[0][1] >= LEAD_SECONDS:
+                self.start += self.parts.pop(0)[1]
+            return clips
+        seconds = self.end - self.start
+        if seconds >= MAX_SECONDS:
+            clips += self.flush(self.quietest())
+        elif (self.quiet >= PAUSE_SECONDS and seconds >= (BUSY_SECONDS if busy else MIN_SECONDS)
+              or self.quiet >= LONG_PAUSE and not busy):
+            clips += self.flush()
         return clips
 
-    def flush(self) -> Clip | None:
-        if not self.parts:
-            return None
-        d = self.device
-        clip = Clip(d.source, self.start, self.end, d.rate, d.channels, b"".join(self.parts), self.speech)
-        self.parts.clear()
-        self.frames = 0
-        self.quiet = 0
-        self.speech = 0.0
-        return clip
+    def expire(self, now: float) -> list[Clip]:
+        """Send the last words when the source stops supplying samples."""
+        return self.flush() if self.speech and now - self.end >= LONG_PAUSE else []
+
+    def quietest(self) -> int:
+        """Where to cut a voice that never pauses: between two words of the last seconds, not inside one."""
+        first = len(self.parts) - 1
+        seconds = self.parts[first][1]
+        while first and seconds + self.parts[first - 1][1] <= 3:
+            first -= 1
+            seconds += self.parts[first][1]
+        return min(range(first, len(self.parts)), key=lambda i: self.parts[i][2]) + 1
+
+    def flush(self, count: int | None = None) -> list[Clip]:
+        parts, self.parts = self.parts[:count], self.parts[count:] if count else []
+        speech = sum(part[3] for part in parts)
+        end = self.start + sum(part[1] for part in parts) if self.parts else self.end
+        clip = Clip(self.device.source, self.start, end, self.device.rate, self.device.channels,
+                    b"".join(part[0] for part in parts), speech)
+        self.start = end
+        self.speech = sum(part[3] for part in self.parts)
+        self.quiet = 0.0
+        # A click or a key press is not a word, and Handy would invent one.
+        return [clip] if speech >= MIN_SPEECH else []
 
 
-def write_wav(clip: Clip, path: Path) -> bool:
-    # Downmix before resampling. Use polyphase anti-aliasing (not dropping samples).
-    samples = np.frombuffer(clip.data, dtype="<i2").astype(np.float32)
-    if not samples.size or np.max(np.abs(samples)) < QUIET_PEAK:
-        return False
-    samples = samples.reshape(-1, clip.channels).mean(axis=1)
-    if clip.rate != 16000:
-        gcd = math.gcd(clip.rate, 16000)
-        samples = resample_poly(samples, 16000 // gcd, clip.rate // gcd)
-    if not samples.size:
-        return False
-    pcm = np.clip(np.round(samples), -32768, 32767).astype("<i2")
+def resample(samples: np.ndarray, rate: int) -> np.ndarray:
+    """To 16 kHz with a windowed-sinc low-pass filter, one weighted sum per output sample."""
+    if rate == RATE:
+        return samples
+    common = math.gcd(rate, RATE)
+    up, down = RATE // common, rate // common
+    slowest = min(rate, RATE)
+    half = math.ceil(24 * rate / slowest)
+    windows = np.lib.stride_tricks.sliding_window_view(np.pad(samples, half), 2 * half + 1)
+    result = np.zeros(math.ceil(len(samples) * up / down), np.float32)
+    for phase in range(min(up, len(result))):
+        offset = np.arange(-half, half + 1) - phase * down % up / up
+        kernel = np.sinc(offset * .92 * slowest / rate) * (1 + np.cos(np.pi * offset / (half + 1)))
+        part = windows[phase * down // up::down] @ (kernel / kernel.sum()).astype(np.float32)
+        result[phase::up] = part[:len(result[phase::up])]
+    return result
+
+
+def write_wav(samples: np.ndarray, path: Path):
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
-        w.setframerate(16000)
-        w.writeframes(pcm.tobytes())
-    return True
+        w.setframerate(RATE)
+        w.writeframes(np.clip(np.round(samples), -32768, 32767).astype("<i2").tobytes())
+
+
+def read_wav(path: Path) -> np.ndarray:
+    with wave.open(str(path), "rb") as w:
+        return np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float32)
+
+
+def remove_old_audio(folder: Path | None = None):
+    """Extracts kept after a failure must not stay on the disk for ever."""
+    for path in (folder or Path(tempfile.gettempdir())).glob(AUDIO_PREFIX + "*"):
+        try:
+            if time.time() - path.stat().st_mtime > AUDIO_DAYS * 86400:
+                shutil.rmtree(path)
+        except OSError:
+            pass
 
 
 class MeetingSession:
@@ -270,7 +321,7 @@ class MeetingSession:
         self.levels: dict[str, float] = {}
         # Successful clips are immediately removed. Failed clips stay in this
         # directory so a transient backend failure cannot silently erase speech.
-        self.directory = Path(tempfile.mkdtemp(prefix="Releve-audio-"))
+        self.directory = Path(tempfile.mkdtemp(prefix=AUDIO_PREFIX))
         self.failed_dir: Path | None = None
         self._counter = 0
         self._thread = threading.Thread(target=self._run, name="meeting", daemon=True)
@@ -287,30 +338,83 @@ class MeetingSession:
     def _enqueue(self, clip: Clip):
         self._counter += 1
         path = self.directory / f"{self._counter:05d}-{clip.source}-{int(clip.start)}s.wav"
-        if write_wav(clip, path):
-            self.emit("queued")
-            self.jobs.put(Job(clip.source, clip.start, clip.end, path, clip.speech))
+        samples = np.frombuffer(clip.data, dtype="<i2").astype(np.float32).reshape(-1, clip.channels).mean(axis=1)
+        write_wav(resample(samples, clip.rate), path)
+        self.emit("queued")
+        self.jobs.put(Job(clip.source, clip.start, clip.end, path, clip.speech))
 
     def _transcriber(self):
-        while (job := self.jobs.get()) is not None:
+        voices = None
+        if any(device.source != "Moi" for device in self.devices):
+            try:
+                from voices import Voices
+                voices = Voices()
+            except Exception:
+                self.emit("warning", "Les voix ne peuvent pas être distinguées : elles resteront sous « Participants ».")
+        bundled = isinstance(self.engine, BundledEngine)
+        failure = None
+        try:
+            if bundled:
+                try:
+                    self.engine.warm_up()
+                except Exception as exc:
+                    failure = str(exc)
+                    self.emit("error", failure)
+                    self.stop_requested.set()
+            while (job := self.jobs.get()) is not None:
+                if failure is not None:
+                    self.failed_dir = self.directory
+                else:
+                    for part in self._split(job, voices) if voices and job.source != "Moi" else [job]:
+                        self._transcribe(part)
+                self.jobs.task_done()
+                self.emit("processed")
+        finally:
+            if bundled:
+                self.engine.close()
+
+    def _split(self, job: Job, voices) -> list[Job]:
+        """One extract per person. The original is only removed once its parts are written."""
+        try:
+            samples = read_wav(job.path)
+            turns = voices.turns(samples)
+            sources = ["Participants" if turn.voice is None else f"Voix {turn.voice + 1}" for turn in turns]
+            if len(turns) < 2:
+                return [replace(job, source=sources[0])] if turns else [job]
+            # Cut in the middle of the silence between two people.
+            cuts = [0.0, *((a.end + b.start) / 2 for a, b in zip(turns, turns[1:])), len(samples) / RATE]
+            parts = []
+            for i, (turn, source) in enumerate(zip(turns, sources)):
+                path = job.path.with_name(f"{job.path.stem}-{i + 1}.wav")
+                write_wav(samples[int(cuts[i] * RATE):int(cuts[i + 1] * RATE)], path)
+                parts.append(Job(source, job.start + turn.start, job.start + turn.end, path, turn.speech))
+            job.path.unlink()
+            return parts
+        except Exception:
+            return [job]  # The words matter more than who said them.
+
+    def _transcribe(self, job: Job):
+        try:
             try:
                 text = self.engine.transcribe(job.path)
-            except Exception as exc:
+            except RuntimeError:
+                if isinstance(self.engine, BundledEngine):
+                    raise
+                text = self.engine.transcribe(job.path)  # One bad start of Handy must not cost a passage.
+        except Exception as exc:
+            self.failed_dir = self.directory
+            self.emit("clip_error", f"{stamp(job.start)} · {job.source} · {exc}")
+        else:
+            if text:
+                self.emit("line", Line(job.source, job.start, job.end, text, job.speech))
+            try:
+                job.path.unlink()
+            except OSError:
                 self.failed_dir = self.directory
-                self.emit("clip_error", f"{stamp(job.start)} · {job.source} · {exc}")
-            else:
-                if text:
-                    self.emit("line", Line(job.source, job.start, job.end, text, job.speech))
-                try:
-                    job.path.unlink()
-                except OSError:
-                    self.failed_dir = self.directory
-            finally:
-                self.emit("processed")
 
     def _run(self):
         api = None
-        streams = []
+        streams = {}
         worker = None
         started = None
         segmenters = {device.source: Segmenter(device) for device in self.devices}
@@ -333,11 +437,11 @@ class MeetingSession:
                     input=True, input_device_index=device.index,
                     frames_per_buffer=1024, stream_callback=callback(device), start=False
                 )
-                streams.append(s)
+                streams[device.source] = s
             if self.stop_requested.is_set():
                 return
             started = time.monotonic()
-            for s in streams:
+            for s in streams.values():
                 s.start_stream()
             self.emit("recording")
             last_warning = 0.0
@@ -348,7 +452,7 @@ class MeetingSession:
                 if status and elapsed - last_warning > 10:
                     self.emit("warning", "Un périphérique audio a signalé un retard. Vérifie la charge du PC.")
                     last_warning = elapsed
-                for clip in segmenters[source].push(data, elapsed):
+                for clip in segmenters[source].push(data, elapsed, self.jobs.unfinished_tasks > 1):
                     self._enqueue(clip)
                 self.levels[source] = segmenters[source].rms
 
@@ -358,15 +462,22 @@ class MeetingSession:
                     consume(self.audio.get(timeout=.25))
                 except queue.Empty:
                     pass
-                if time.monotonic() - last_check > 1:
-                    if not all(s.is_active() for s in streams):
-                        raise RuntimeError("Un périphérique audio s’est arrêté. Relance la réunion après avoir vérifié tes périphériques.")
+                if time.monotonic() - last_check > .3:
                     last_check = time.monotonic()
+                    for segmenter in segmenters.values() if self.audio.empty() else ():
+                        for clip in segmenter.expire(last_check - started):
+                            self._enqueue(clip)
+                    # Losing the headset must not lose the rest of the meeting.
+                    for source in [source for source, s in streams.items() if not s.is_active()]:
+                        streams.pop(source).close()
+                        if not streams:
+                            raise RuntimeError("Le périphérique audio s’est arrêté. Vérifie tes périphériques, puis relance la réunion.")
+                        self.emit("warning", f"La source « {source} » s’est arrêtée. L’autre continue : relance la réunion pour la retrouver.")
         except Exception as exc:
             self.emit("error", str(exc))
         finally:
             # Close capture first, then drain the last callbacks before flushing.
-            for s in streams:
+            for s in streams.values():
                 try:
                     if s.is_active():
                         s.stop_stream()
@@ -394,7 +505,7 @@ class MeetingSession:
                     self.emit("error", str(exc))
                 for segmenter in segmenters.values():
                     try:
-                        if clip := segmenter.flush():
+                        for clip in segmenter.flush():
                             self._enqueue(clip)
                     except Exception as exc:
                         self.emit("error", str(exc))
