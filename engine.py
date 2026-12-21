@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,7 @@ MIN_SECONDS = 8
 MAX_SECONDS = 16
 PAUSE_SECONDS = .55
 QUIET_PEAK = 24
+SPEECH_RMS = 120
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,7 @@ class Clip:
     rate: int
     channels: int
     data: bytes
+    speech: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,7 @@ class Job:
     start: float
     end: float
     path: Path
+    speech: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -55,11 +59,25 @@ class Line:
     start: float
     end: float
     text: str
+    speech: float = 0.0  # Seconds actually voiced, pauses excluded.
 
 
 def stamp(seconds: float) -> str:
     seconds = max(0, int(seconds))
     return f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+
+
+def fold(text: str) -> str:
+    """Lower case without accents, one character for one character so positions still match."""
+    return "".join((unicodedata.normalize("NFD", char)[0].lower() or char)[0] for char in text)
+
+
+def speaking_time(lines: list[Line]) -> dict[str, float]:
+    """Voiced seconds per source. Empty unless both sources spoke: one voice alone has no share."""
+    totals: dict[str, float] = {}
+    for line in lines:
+        totals[line.source] = totals.get(line.source, 0) + line.speech
+    return totals if len(totals) > 1 and all(totals.values()) else {}
 
 
 def export_text(lines: list[Line]) -> str:
@@ -174,6 +192,7 @@ class Segmenter:
         self.frames = 0
         self.quiet = 0.0
         self.rms = 0.0
+        self.speech = 0.0
         self.start = 0.0
         self.end = 0.0
 
@@ -198,7 +217,9 @@ class Segmenter:
         self.end = end
         samples = np.frombuffer(data, dtype="<i2").astype(np.float32)
         self.rms = float(np.sqrt(np.mean(samples * samples)))
-        self.quiet = self.quiet + duration if self.rms < 120 else 0
+        self.quiet = self.quiet + duration if self.rms < SPEECH_RMS else 0
+        if self.rms >= SPEECH_RMS:
+            self.speech += duration
         seconds = self.frames / d.rate
         if seconds >= MAX_SECONDS or (seconds >= MIN_SECONDS and self.quiet >= PAUSE_SECONDS):
             if clip := self.flush():
@@ -209,10 +230,11 @@ class Segmenter:
         if not self.parts:
             return None
         d = self.device
-        clip = Clip(d.source, self.start, self.end, d.rate, d.channels, b"".join(self.parts))
+        clip = Clip(d.source, self.start, self.end, d.rate, d.channels, b"".join(self.parts), self.speech)
         self.parts.clear()
         self.frames = 0
         self.quiet = 0
+        self.speech = 0.0
         return clip
 
 
@@ -267,7 +289,7 @@ class MeetingSession:
         path = self.directory / f"{self._counter:05d}-{clip.source}-{int(clip.start)}s.wav"
         if write_wav(clip, path):
             self.emit("queued")
-            self.jobs.put(Job(clip.source, clip.start, clip.end, path))
+            self.jobs.put(Job(clip.source, clip.start, clip.end, path, clip.speech))
 
     def _transcriber(self):
         while (job := self.jobs.get()) is not None:
@@ -278,7 +300,7 @@ class MeetingSession:
                 self.emit("clip_error", f"{stamp(job.start)} · {job.source} · {exc}")
             else:
                 if text:
-                    self.emit("line", Line(job.source, job.start, job.end, text))
+                    self.emit("line", Line(job.source, job.start, job.end, text, job.speech))
                 try:
                     job.path.unlink()
                 except OSError:

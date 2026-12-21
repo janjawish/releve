@@ -10,8 +10,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import app
+import assistant as ai
 import updater
-from engine import Device, HandyEngine
+from engine import Device, HandyEngine, Line
 from test_engine import FAKE_CLI, signal
 
 
@@ -146,6 +147,65 @@ class MeetingFlow(unittest.TestCase):
         install.assert_called_once_with(self.release)
         with self.assertRaises(tk.TclError):
             window.root.winfo_exists()
+        self.assertEqual(self.errors, [])
+
+    def test_search_and_assistant(self):
+        window = self.open()
+        helper = window.assistant
+        for start, source, text in ((60, "Participants", "Le budget est validé ?"), (90, "Moi", "Été comme hiver, le BUDGET reste fixe.")):
+            window.insert_line(Line(source, start, start + 8, text, 4.0))
+        window.open_search()
+        window.query.set("budget")
+        self.assertEqual(window.search_count["text"], "1 sur 2")
+        window.find(1)
+        self.assertEqual(window.text.get("current.first", "current.last"), "BUDGET")
+        window.query.set("ete")
+        self.assertEqual(window.text.get("current.first", "current.last"), "Été")
+        window.close_search()
+
+        calls = []
+
+        def answer(provider, model, instructions, data, cancel):
+            calls.append((instructions, data))
+            if instructions == ai.SUGGEST:
+                return ('{"memoire":"m","suggestions":[{"type":"réponse","a_propos":"Le budget est validé ?",'
+                        '"pour_moi":true,"texte":"Oui, il reste fixe."}]}')
+            if instructions == ai.REPORT:
+                return '{"decisions":[{"texte":"Budget fixe","temps":"00:01:30"}],"actions":[]}'
+            return "Le budget est fixe [00:01:30]."
+
+        helper.provider = ai.CLAUDE
+        window.toggle_assistant()
+        with patch.object(ai, "ask", answer), patch.object(app.messagebox, "askokcancel", return_value=True) as consent:
+            window.phase, helper.approved_provider = "recording", ai.CLAUDE
+            window.session = SimpleNamespace(levels={})
+            helper.auto.set(True)
+            self.wait(window, lambda: helper.history)
+            self.assertIn("On te demande", helper.text.get("1.0", "end"))
+            self.assertEqual(helper.text.index("@0,0"), "1.0")
+            self.wait(window, lambda: not helper.job)
+            helper.last_request = float("-inf")
+            helper.tick()
+            self.assertIsNone(helper.job)  # Nothing new was said: no second request.
+
+            window.phase, window.completed, helper.approved_provider = "idle", True, None
+            window.update_actions()
+            window.show_speaking_time()
+            self.assertIn("50 %", window.legend["Moi"]["text"])
+            self.wait(window, lambda: helper.report_button.winfo_manager())
+            for _ in range(2):  # The second click shows the same result again.
+                helper.report_button.invoke()
+                self.wait(window, lambda: not helper.job)
+            helper.entry.insert(0, "Quel budget ?")
+            helper.discuss()
+            self.wait(window, lambda: not helper.job)
+        self.assertEqual([call[0] for call in calls], [ai.SUGGEST, ai.REPORT, ai.DISCUSS])
+        self.assertIn("Quel budget ?", calls[-1][1])
+        self.assertIn("Budget fixe", helper.report)
+        self.assertEqual(helper.entry.get(), "")
+        consent.assert_called_once()
+        window.show_passage("00:01:30")
+        self.assertEqual(window.text.get("current.first", "current.last"), "00:01:30")
         self.assertEqual(self.errors, [])
 
     def test_no_source_is_remembered_and_bad_settings_ignored(self):

@@ -5,6 +5,7 @@ import json
 import math
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -17,7 +18,7 @@ from tkinter import filedialog, messagebox, ttk
 import assistant as ai
 import theme
 import updater
-from engine import HandyEngine, MeetingSession, enumerate_devices, export_text, find_handy, stamp
+from engine import HandyEngine, MeetingSession, enumerate_devices, export_text, find_handy, fold, speaking_time, stamp
 from theme import (ICE, INK, LINE, MUTED, PAGE, PRUSSIAN, PRUSSIAN_SOFT, READING, RED, RED_DEEP, RED_TINT, SIDE,
                    UI, UI_LIGHT, UI_STRONG, YELLOW, YELLOW_DEEP, mix, px)
 
@@ -97,7 +98,7 @@ class Releve:
         if saved.get("ia") in ai.PROVIDERS:
             self.assistant.provider = saved["ia"]
             self.assistant.model = saved.get("modele_ollama", "")
-            self.assistant.render()
+            self.assistant.show_placeholder()
             self.assistant.set_status()
         if self.capture_supported:
             self.refresh_devices()
@@ -223,6 +224,7 @@ class Releve:
         self.build_setup(workspace)
         self.build_page(workspace)
         self.root.bind("<Control-s>", lambda _: self.export_file())
+        self.root.bind("<Control-f>", lambda _: self.open_search())
 
     def build_band(self):
         """The instrument: state, live trace of both voices, clock, stop."""
@@ -308,7 +310,7 @@ class Releve:
     def build_page(self, workspace):
         page = tk.Frame(workspace, bg=PAGE)
         page.grid(row=0, column=1, sticky="nsew")
-        page.rowconfigure(1, weight=1)
+        page.rowconfigure(2, weight=1)
         page.columnconfigure(0, weight=1)
 
         toolbar = tk.Frame(page, bg=PAGE, padx=px(20), pady=px(10))
@@ -320,8 +322,23 @@ class Releve:
         self.assistant_toggle = self.button(toolbar, "Assistant", self.toggle_assistant, icon="talk")
         self.assistant_toggle.pack(side="right", padx=(0, px(4)))
 
+        self.search_button = self.button(toolbar, "Rechercher", self.open_search, icon="search")
+        self.search_button.pack(side="right", padx=(0, px(4)))
+        self.search_bar = tk.Frame(page, bg=PAGE, padx=px(24))
+        self.query = tk.StringVar(master=self.root)
+        self.query.trace_add("write", lambda *_: self.find())
+        self.hits, self.hit = [], 0
+        self.search_field = ttk.Entry(self.search_bar, textvariable=self.query, font=(UI, 11))
+        self.search_field.pack(side="left", fill="x", expand=True)
+        self.search_field.bind("<Return>", lambda _: self.find(1))
+        self.search_field.bind("<Shift-Return>", lambda _: self.find(-1))
+        self.search_field.bind("<Escape>", lambda _: self.close_search())
+        self.search_count = self.label(self.search_bar, color=MUTED)
+        self.search_count.pack(side="left", padx=px(12))
+        self.button(self.search_bar, "Fermer", self.close_search).pack(side="right")
+
         body = tk.Frame(page, bg=PAGE)
-        body.grid(row=1, column=0, sticky="nsew")
+        body.grid(row=2, column=0, sticky="nsew")
         self.text = tk.Text(body, bg=PAGE, fg=INK, font=(READING, 12), wrap="word",
                             relief="flat", padx=px(24), pady=px(8), spacing2=px(3), tabs=(px(MARGIN),),
                             highlightthickness=px(1), highlightbackground=PAGE, highlightcolor=LINE,
@@ -336,7 +353,11 @@ class Releve:
         self.text.tag_configure("Moi", foreground=INK, background=YELLOW, font=(UI_STRONG, 10))
         self.text.tag_configure("Participants", foreground=PRUSSIAN, background=mix(PAGE, ICE, .55),
                                 font=(UI_STRONG, 10))
-        self.text.tag_configure("speech", lmargin1=px(MARGIN), lmargin2=px(MARGIN), rmargin=px(12), spacing3=px(14))
+        self.text.tag_configure("speech", lmargin1=px(MARGIN), lmargin2=px(MARGIN), rmargin=px(12))
+        # A thin line, not spacing: Tk would stretch the search highlight over it.
+        self.text.tag_configure("gap", font=(UI, 6))
+        self.text.tag_configure("found", background=ICE)
+        self.text.tag_configure("current", background=YELLOW, foreground=INK)
         self.text.tag_raise("sel")
 
         self.empty = tk.Frame(body, bg=PAGE)
@@ -346,7 +367,7 @@ class Releve:
         self.empty_hint.pack(fill="x", pady=(px(6), 0))
 
         footer = tk.Frame(page, bg=PAGE)
-        footer.grid(row=2, column=0, sticky="ew")
+        footer.grid(row=3, column=0, sticky="ew")
         self.notice_bar = tk.Frame(footer, bg=RED_TINT, padx=px(24), pady=px(5))
         self.notice_label = self.label(self.notice_bar, color=RED, bg=RED_TINT)
         self.notice_label.pack(side="left", fill="x", expand=True)
@@ -407,9 +428,60 @@ class Releve:
         self.text.tag_remove("sel", "1.0", "end")
         self.text.yview_moveto(1)
 
+    def open_search(self):
+        if self.lines:
+            self.search_bar.grid(row=1, column=0, sticky="ew", pady=(0, px(8)))
+            self.search_field.focus_set()
+            self.search_field.selection_range(0, "end")
+            self.find()
+
+    def close_search(self):
+        self.query.set("")
+        self.search_bar.grid_remove()
+        self.root.focus_set()
+
+    def find(self, step=None):
+        """Highlight every match. step moves between them, 0 only refreshes after a new passage."""
+        self.text.tag_remove("found", "1.0", "end")
+        self.text.tag_remove("current", "1.0", "end")
+        needle, content = fold(self.query.get().strip()), fold(self.text.get("1.0", "end-1c"))
+        self.hits = [match.start() for match in re.finditer(re.escape(needle), content)] if needle else []
+        self.hit = (0 if step is None else self.hit + step) % max(1, len(self.hits))
+        self.search_count.configure(text="" if not needle else f"{self.hit + 1} sur {len(self.hits)}"
+                                    if self.hits else "Aucun résultat")
+        if self.hits:
+            # One call with line.column indices: a common letter can match thousands of times.
+            starts = [0] + [match.end() for match in re.finditer("\n", content)]
+            ranges = []
+            for position in self.hits:
+                row = bisect_right(starts, position)
+                column = position - starts[row - 1]
+                ranges += f"{row}.{column}", f"{row}.{column + len(needle)}"
+            self.text.tag_add("found", *ranges)
+            current = ranges[2 * self.hit]
+            self.text.tag_add("current", current, ranges[2 * self.hit + 1])
+            if step != 0:
+                self.text.see(current)
+
+    def show_passage(self, time_text):
+        """Scroll to the passage behind a timecode quoted by the assistant."""
+        for line, mark in zip(self.lines, self.line_marks):
+            if stamp(line.start) == time_text:
+                start = self.text.index(mark)
+                self.text.yview(start)
+                self.text.tag_remove("current", "1.0", "end")
+                self.text.tag_add("current", start, f"{start}+{len(time_text)}c")
+                return
+
+    def show_speaking_time(self):
+        totals = speaking_time(self.lines) if self.completed else {}
+        for source, label in self.legend.items():
+            share = f"  {totals[source] / sum(totals.values()):.0%}".replace("%", " %") if totals else ""
+            label.configure(text=source + share, width=18 if share else 12)
+
     def toggle_assistant(self):
         self.assistant.toggle()
-        self.assistant_toggle.configure(text="Masquer l’assistant" if self.assistant.visible else "Assistant")
+        self.assistant_toggle.configure(text="Masquer" if self.assistant.visible else "Assistant")
 
     def notice(self, text="", detail="", folder=None):
         self.notice_detail = detail
@@ -621,6 +693,7 @@ class Releve:
             self.update_bar.pack_forget()
 
         self.enable(self.copy, bool(self.lines))
+        self.enable(self.search_button, bool(self.lines))
         self.enable(self.export, bool(self.lines))
         if self.lines:
             self.empty.place_forget()
@@ -689,6 +762,8 @@ class Releve:
         self.text.configure(state="disabled")
         self.notice()
         self.clear_feedback()
+        self.close_search()
+        self.show_speaking_time()
         self.assistant.reset()
         self.update_actions()
 
@@ -750,7 +825,7 @@ class Releve:
         self.text.configure(state="normal")
         self.text.insert(index, f"{stamp(line.start)}\t", ("time",),
                          f" {line.source} ", (line.source,), "\n", ("time",),
-                         line.text + "\n", ("speech", mark))
+                         line.text + "\n", ("speech", mark), "\n", ("gap",))
         self.text.mark_set(mark, index)
         self.text.configure(state="disabled")
         self.line_marks.insert(position, mark)
@@ -764,6 +839,8 @@ class Releve:
                 self.text.tag_delete(mark)
 
         self.animate(mark, reveal, 450)
+        if self.query.get():
+            self.find(0)
 
         if follow:
             self.text.yview_moveto(1)
@@ -809,7 +886,7 @@ class Releve:
             return
         # The file dialog runs an event loop, so export the latest text after it closes.
         try:
-            Path(path).write_text(export_text(self.lines), encoding="utf-8")
+            Path(path).write_text(self.assistant.report + export_text(self.lines), encoding="utf-8")
         except OSError as exc:
             messagebox.showerror("Export impossible", str(exc), parent=self.root)
         else:
@@ -905,6 +982,7 @@ class Releve:
             self.session = None
             self.consent.set(False)
             self.assistant.auto.set(False)
+            self.show_speaking_time()
             if value:
                 self.error = self.error or "Certains extraits audio sont toujours disponibles."
                 self.audio_folder = value
@@ -935,34 +1013,59 @@ class MeetingAssistant:
         self.history = []
         self.memory = ""
         self.job = None
+        self.job_manual = False
         self.last_request = float("-inf")
-        self.seen_lines = 0
+        self.sent = set()  # Passages the automatic mode already read, never sent twice.
+        self.turns = []
+        self.report = ""
+        self.shown = {}  # Results still valid: mark in the feed and passages they cover.
+        self.links = 0
+        self.review = None
         self.frame = tk.Frame(parent, bg=SIDE, padx=px(24), pady=px(10))
-        heading = tk.Frame(self.frame, bg=SIDE)
-        heading.pack(fill="x")
-        app.heading(heading, "Suggestions").pack(side="left")
-        app.button(heading, "Contexte et IA", self.configure, bg=SIDE).pack(side="right")
+        top = tk.Frame(self.frame, bg=SIDE)
+        top.pack(fill="x")
+        app.button(top, "Contexte et IA", self.configure, bg=SIDE).pack(side="right")
+        self.idea_button = app.button(top, "Proposer une idée", self.suggest, bg=SIDE)
+        self.summary_button = app.button(top, "Résumer 5 min", self.summarize, bg=SIDE)
+        self.report_button = app.button(top, "Décisions et actions", self.make_report, bg=SIDE)
 
         output = tk.Frame(self.frame, bg=SIDE)
         output.pack(fill="x")
-        self.text = tk.Text(output, height=4, width=1, wrap="word", state="disabled",
+        self.text = tk.Text(output, height=3, width=1, wrap="word", state="disabled",
                             bg=SIDE, fg=INK, font=(READING, 11), relief="flat", padx=0, pady=px(4),
+                            selectbackground=ICE, selectforeground=INK, spacing2=px(2),
                             highlightthickness=px(1), highlightbackground=SIDE, highlightcolor=LINE)
-        self.text.tag_configure("kind", foreground=INK, background=YELLOW, font=(UI_STRONG, 10))
+        self.text.tag_configure("say", foreground=INK, background=YELLOW, font=(UI_STRONG, 10))
+        self.text.tag_configure("info", foreground=PRUSSIAN, background=ICE, font=(UI_STRONG, 10))
+        self.text.tag_configure("about", foreground=MUTED, font=(UI, 10))
+        self.text.tag_configure("link", foreground=PRUSSIAN, underline=True, font=(UI, 10))
+        self.text.tag_bind("link", "<Enter>", lambda _: self.text.configure(cursor="hand2"))
+        self.text.tag_bind("link", "<Leave>", lambda _: self.text.configure(cursor="xterm"))
         scrollbar = ttk.Scrollbar(output, orient="vertical", style="Side.Vertical.TScrollbar", command=self.text.yview)
         scrollbar.pack(side="right", fill="y")
         self.text.configure(yscrollcommand=scrollbar.set)
         self.text.pack(fill="x", expand=True)
 
+        ask = tk.Frame(self.frame, bg=SIDE)
+        ask.pack(fill="x", pady=(px(4), 0))
+        app.label(ask, "Question ou idée", color=MUTED, bg=SIDE).pack(side="left", padx=(0, px(8)))
+        self.entry = ttk.Entry(ask, font=(UI, 11))
+        self.entry.pack(side="left", fill="x", expand=True)
+        self.entry.bind("<Return>", lambda _: self.discuss())
+        self.ask_button = app.button(ask, "Demander", self.discuss, kind="solid", bg=SIDE)
+        self.ask_button.pack(side="right", padx=(px(6), 0))
+
         actions = tk.Frame(self.frame, bg=SIDE)
-        actions.pack(fill="x", pady=(px(4), 0))
-        self.request_button = app.button(actions, "Proposer une idée", self.request, kind="solid", bg=SIDE)
-        self.request_button.pack(side="right")
+        actions.pack(fill="x")
+        self.verify_button = app.button(actions, "Vérifier", self.verify, bg=SIDE)
+        self.verify_button.pack(side="right")
+        self.rephrase_button = app.button(actions, "Reformuler", self.rephrase, bg=SIDE)
+        self.rephrase_button.pack(side="right")
         self.auto_button = app.checkbox(actions, "Auto", self.auto, self.toggle_auto, bg=SIDE)
         self.auto_button.pack(side="left")
-        self.status = app.label(actions, size=9, color=MUTED, bg=SIDE, wraplength=px(190))
+        self.status = app.label(actions, size=9, color=MUTED, bg=SIDE, wraplength=px(210))
         self.status.pack(side="left", fill="x", expand=True, padx=px(6))
-        self.render()
+        self.show_placeholder()
         self.set_status()
 
     def toggle(self):
@@ -1035,7 +1138,8 @@ class MeetingAssistant:
                 self.cancel()
                 self.approved_provider = None
                 self.provider, self.model, self.context = selection, selected_model, notes
-                self.render()
+                self.shown.clear()  # A new context deserves new answers.
+                self.show_placeholder()
                 self.set_status()
                 app.save_settings()
             dialog.destroy()
@@ -1057,8 +1161,9 @@ class MeetingAssistant:
     def authorize(self):
         if self.provider not in ai.CLOUD or self.provider == self.approved_provider:
             return True
-        data = (f"Pour cette réunion, les demandes à {self.provider} envoient le contexte "
-                "et des passages récents de transcription au fournisseur. Seul le texte est partagé.")
+        data = (f"Pour cette réunion, les demandes à {self.provider} envoient le contexte et la transcription : "
+                "les passages récents, ou le texte complet pour le bilan et les questions. "
+                "Vérifier une affirmation lance une recherche web. L’audio reste sur ce PC.")
         if not messagebox.askokcancel("Partager avec " + self.provider, data, parent=self.app.root):
             return False
         self.approved_provider = self.provider
@@ -1070,70 +1175,241 @@ class MeetingAssistant:
         self.tick()
 
     def tick(self):
-        active = self.app.phase in ("starting", "recording", "finishing")
+        app = self.app
+        active = app.phase in ("starting", "recording", "finishing")
         enabled = self.provider != ai.OFF
         self.auto_button.configure(state="normal" if enabled and active else "disabled")
-        has_input = bool(self.app.lines or self.context)
-        self.app.enable(self.request_button, enabled and has_input and not self.job)
-        if (self.visible and self.auto.get() and self.app.phase == "recording"
-                and len(self.app.lines) > self.seen_lines and time.monotonic() - self.last_request >= ai.AUTO_INTERVAL):
-            self.request(manual=False)
+        review = app.phase == "idle" and app.completed and bool(app.lines)
+        if review != self.review:
+            self.review = review
+            for button in (self.idea_button, self.summary_button, self.report_button):
+                button.pack_forget()
+            for button in (self.report_button,) if review else (self.idea_button, self.summary_button):
+                button.pack(side="left", padx=(0, px(8)))
+        # A click may replace an automatic request, never another click.
+        ready = enabled and not (self.job and self.job_manual)
+        given = bool(self.given_text())
+        app.enable(self.idea_button, ready and bool(app.lines or self.context))
+        app.enable(self.summary_button, ready and bool(app.lines))
+        app.enable(self.report_button, ready)
+        app.enable(self.ask_button, ready and given and bool(app.lines or self.context))
+        app.enable(self.rephrase_button, ready and given)
+        app.enable(self.verify_button, ready and given)
 
-    def request(self, manual=True):
-        if not self.visible or self.job or self.provider == ai.OFF or not (self.app.lines or self.context):
+        waited = time.monotonic() - self.last_request
+        if (self.visible and self.auto.get() and app.phase == "recording" and not self.job
+                and waited >= ai.QUESTION_INTERVAL and len(app.lines) != len(self.sent)):
+            fresh = [line for line in app.lines if line not in self.sent]
+            asked = any(line.source == "Participants" and ai.is_question(line.text) for line in fresh)
+            if asked or waited >= ai.AUTO_INTERVAL and sum(len(line.text) for line in fresh) >= ai.AUTO_MIN_CHARS:
+                self.suggest(manual=False)
+
+    def given_text(self):
+        """What the user typed, or else the passage selected in the transcript."""
+        typed = self.entry.get().strip()
+        if not typed and self.app.text.tag_ranges("sel"):
+            typed = self.app.text.get("sel.first", "sel.last")
+        return " ".join(typed.split())[:1000]
+
+    def start(self, note, work, done, manual=True):
+        """Run work(provider, model, cancel) off the main thread, then done(result) on it."""
+        if not self.visible or self.provider == ai.OFF or self.job and (self.job_manual or not manual):
             return
         if manual and not self.authorize():
             return
         if self.provider in ai.CLOUD and self.provider != self.approved_provider:
             return
-        history = self.history[:]
-        prompt = ai.make_prompt(self.context, self.app.lines, self.memory, history, manual)
+        if self.job:
+            self.job.set()
         provider, model = self.provider, self.model
-        cancel = threading.Event()
-        self.job = cancel
+        cancel = self.job = threading.Event()
+        self.job_manual = manual
         self.last_request = time.monotonic()
-        self.seen_lines = len(self.app.lines)
-        self.set_status("Recherche d’une piste…")
-        self.app.enable(self.request_button, False)
+        self.set_status(note)
 
         def run():
             try:
-                result = ai.suggest(provider, model, prompt, history, cancel)
-                error = ""
+                result, error = work(provider, model, cancel), ""
             except ai.SuggestionError as exc:
                 result, error = None, str(exc)
             except OSError:
                 result, error = None, f"Impossible de lancer {provider}."
-            self.app.events.put(("suggestion", (cancel, result, error)))
+            self.app.events.put(("suggestion", (cancel, done, result, error)))
 
         threading.Thread(target=run, name="releve-assistant").start()
 
-    def receive(self, cancel, reply, error):
+    def receive(self, cancel, done, result, error):
         if self.job is not cancel:
             return
         self.job = None
         if cancel.is_set():
             return
         if error:
-            self.auto.set(False)
+            if not self.job_manual:
+                self.auto.set(False)
             self.set_status(error, error=True)
         else:
+            self.set_status()
+            done(result)
+
+    def suggest(self, manual=True):
+        lines, history, context, memory = self.app.lines[:], self.history[:], self.context, self.memory
+        fresh = [line for line in lines if line not in self.sent]
+        # The memory covers what was read: send the new passages and a little of what precedes.
+        first = lines.index(fresh[0]) if fresh else len(lines)
+        recent, _ = ai.transcript(lines[max(0, first - 4):], ai.RECENT_LIMIT)
+
+        def work(provider, model, cancel):
+            data = ai.pack(mode="demande manuelle" if manual else "nouveaux échanges", contexte=context,
+                           memoire_precedente=memory, echanges_recents=recent,
+                           deja_propose=[item.about or item.text for item in history[-12:]])
+            return ai.parse_reply(ai.ask(provider, model, ai.SUGGEST, data, cancel), history, lines)
+
+        def done(reply):
+            self.sent.update(lines)
             self.memory = reply.memory or self.memory
             self.history.extend(reply.suggestions)
-            self.render()
-            self.set_status("" if reply.suggestions else "Aucune nouvelle piste.")
+            follow = manual or self.text.yview()[1] >= .999
+            marks = []
+            for item in reply.suggestions:
+                claim = item.kind == ai.KINDS["vérifier"]
+                marks.append(self.publish(
+                    "On te demande" if item.mine else item.kind, item.text, about=item.about, follow=False,
+                    say=not claim and item.kind != ai.KINDS["contradiction"], claim=claim))
+            if marks and follow:
+                self.text.yview(marks[0])  # The most important comes first.
+            if manual and not reply.suggestions:
+                self.set_status("Aucune nouvelle piste.")
 
-    def render(self):
+        self.start("Recherche d’une piste…" if manual else "Écoute…", work, done, manual)
+
+    def summarize(self):
+        if self.reopen("Résumé"):
+            return
+        lines = self.app.lines[:]
+        since = max(line.end for line in lines) - ai.SUMMARY_SECONDS
+        self.write("Résumé", "Résumé en cours…", ai.SUMMARY, [line for line in lines if line.end > since], lines,
+                   about=f"depuis {stamp(max(since, lines[0].start))}")
+
+    def make_report(self):
+        if self.reopen("Bilan"):
+            return
+        lines, context = self.app.lines[:], self.context
+
+        def finish(answer):
+            text = ai.parse_report(answer, lines, context)
+            totals = speaking_time(lines)
+            if totals:
+                text += "\n\nTemps de parole\n" + "\n".join(
+                    f"• {source} : {stamp(seconds)} ({seconds / sum(totals.values()):.0%})"
+                    for source, seconds in totals.items())
+            return text
+
+        def keep(text):
+            self.report = text + "\n\nTranscription\n\n"
+            self.app.saved = False
+            self.app.update_feedback()
+
+        self.write("Bilan", "Lecture de la réunion…", ai.REPORT, lines, lines, finish=finish, keep=keep)
+
+    def discuss(self):
+        question, lines = self.given_text(), self.app.lines[:]
+        if not question or not (lines or self.context):
+            return
+
+        def keep(text):
+            self.turns.append({"demande": question, "reponse": text})
+            if self.entry.get().strip() == question:
+                self.entry.delete(0, "end")
+
+        self.write("Réponse", "Lecture de la transcription…", ai.DISCUSS, lines, lines, about=question, keep=keep,
+                   demande=question, echanges_precedents=self.turns[-3:])
+
+    def rephrase(self):
+        idea = self.given_text()
+        self.write("À dire", "Reformulation…", ai.REPHRASE, self.app.lines[-4:], self.app.lines[:], say=True, demande=idea)
+
+    def write(self, label, note, instructions, passages, lines, *, about="", say=False, finish=None, keep=None, **data):
+        """Ask for one text about some passages and add it to the feed."""
+        context = self.context
+
+        def work(provider, model, cancel):
+            text, since = ai.transcript(passages, ai.FULL_LIMIT[provider])
+            answer = ai.ask(provider, model, instructions, ai.pack(contexte=context, transcription=text, **data), cancel)
+            return finish(answer) if finish else ai.clean(answer, lines), since
+
+        def done(result):
+            text, since = result
+            if since is not None:
+                text = f"Lu seulement depuis {stamp(since)}, limite du modèle local.\n{text}"
+            if keep:
+                keep(text)
+            self.shown[label] = self.publish(label, text, about=about, say=say), len(lines)
+
+        self.start(note, work, done)
+
+    def reopen(self, label):
+        """Show a result again when nothing was said since, instead of paying for it twice."""
+        mark, count = self.shown.get(label, ("", -1))
+        if count != len(self.app.lines):
+            return False
+        self.text.yview(mark)
+        return True
+
+    def verify(self, claim=""):
+        claim = claim or self.given_text()
+        self.start("Recherche de sources…", lambda provider, model, cancel: ai.verify(provider, model, claim, cancel),
+                   lambda text: self.publish("Vérification", text, about=claim))
+
+    def show_placeholder(self):
+        if self.links:
+            return
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
-        if not self.history:
-            self.text.insert("end", "Choisis une IA et ajoute ton contexte dans « Contexte et IA »."
-                             if self.provider == ai.OFF else "Les pistes à dire en réunion apparaîtront ici.")
-        for item in self.history[-2:]:
-            if self.text.index("end-1c") != "1.0":
-                self.text.insert("end", "\n\n")
-            self.text.insert("end", f" {item.kind} ", ("kind",), "  " + item.text, ())
+        self.text.insert("end", "Choisis une IA et ajoute ton contexte dans « Contexte et IA »."
+                         if self.provider == ai.OFF else
+                         "Coche Auto pendant la réunion pour repérer les questions, contradictions et faits à vérifier.",
+                         ("about",))
         self.text.configure(state="disabled")
+
+    def publish(self, label, body, *, about="", say=False, claim=False, follow=True):
+        """Add an entry to the feed. Timecodes and web addresses become links."""
+        text = self.text
+        text.configure(state="normal")
+        if self.links:
+            text.insert("end", "\n\n")
+        else:
+            text.delete("1.0", "end")
+        self.links += 1
+        mark = f"entree-{self.links}"
+        text.mark_set(mark, "end-1c")
+        text.mark_gravity(mark, "left")
+        text.insert("end", f" {label} ", ("say" if say else "info",))
+        for tag, content in ((("about",), f"  {about}" if about else ""), ((), "\n" + body)):
+            for part in re.split(r"(\d\d:\d\d:\d\d|https?://\S+)", content):
+                if re.fullmatch(r"\d\d:\d\d:\d\d", part):
+                    self.link(part, lambda part=part: self.app.show_passage(part))
+                elif part.startswith(("https://", "http://")):
+                    self.link(part, lambda part=part: webbrowser.open(part))
+                else:
+                    text.insert("end", part, tag)
+        if claim:
+            text.insert("end", "  ")
+            self.link("Vérifier", lambda: self.verify(body))
+        text.configure(state="disabled")
+        text.update_idletasks()
+        needed = text.count("1.0", "end", "displaylines")
+        needed = needed[0] if isinstance(needed, tuple) else needed or 1
+        text.configure(height=min(max(3, needed), max(4, self.app.root.winfo_height() // px(95))))
+        if follow:
+            text.yview(mark)
+        return mark
+
+    def link(self, label, command):
+        self.links += 1
+        tag = f"lien-{self.links}"
+        self.text.insert("end", label, ("link", tag))
+        self.text.tag_bind(tag, "<Button-1>", lambda _: command())
 
     def cancel(self):
         if self.job:
@@ -1144,11 +1420,15 @@ class MeetingAssistant:
         self.auto.set(False)
         self.cancel()
         self.approved_provider = None
-        self.seen_lines = 0
         self.last_request = float("-inf")
+        self.sent.clear()
         self.history.clear()
-        self.memory = ""
-        self.render()
+        self.turns.clear()
+        self.shown.clear()
+        self.memory = self.report = ""
+        self.links = 0
+        self.text.configure(height=3)
+        self.show_placeholder()
         self.set_status()
 
 

@@ -13,7 +13,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 REPO = "janjawish/releve"
 ASSET = "Releve.zip"
 FOLDER = Path(__file__).resolve().parent

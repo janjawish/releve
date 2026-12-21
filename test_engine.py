@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from engine import (
-    Clip, Device, HandyEngine, Line, MeetingSession, Segmenter, export_text, parse_json, write_wav,
+    Clip, Device, HandyEngine, Line, MeetingSession, Segmenter, export_text, fold, parse_json, speaking_time, write_wav,
 )
 
 FAKE_CLI = """
@@ -73,6 +73,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(s.rms, 0)
         self.assertEqual(len(clips), 1)
         self.assertEqual((clips[0].start, clips[0].end), (0, 9))
+        self.assertEqual(clips[0].speech, 8)  # The silent second does not count.
         s.push(signal(16000, 1, 1), 10)
         old = s.push(signal(16000, 1, 1), 15)
         self.assertEqual(len(old), 1)
@@ -83,6 +84,16 @@ class Tests(unittest.TestCase):
         text = export_text([Line("Participants", 20, 25, "Suite"), Line("Moi", 2, 7, "Début")])
         self.assertTrue(text.startswith("[00:00:02] Moi\nDébut"))
         self.assertIn("[00:00:20] Participants\nSuite", text)
+
+    def test_fold_keeps_positions(self):
+        text = "Été à Nîmes, İstanbul, cœur, ß"
+        self.assertEqual(len(fold(text)), len(text))
+        self.assertEqual(fold("ÉTÉ"), "ete")
+
+    def test_speaking_time_needs_both_sources(self):
+        mine = [Line("Moi", 0, 8, "a", 3.0), Line("Moi", 9, 16, "b", 1.0)]
+        self.assertEqual(speaking_time(mine), {})
+        self.assertEqual(speaking_time([*mine, Line("Participants", 5, 12, "c", 4.0)]), {"Moi": 4.0, "Participants": 4.0})
 
     def test_handy_subprocess_contract(self):
         with tempfile.TemporaryDirectory() as d:

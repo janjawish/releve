@@ -56,18 +56,37 @@ L’intégration a été vérifiée contre le code source officiel de [Handy v0.
 - La transcription n'est conservée durablement que si tu l'exportes. Évite de fermer sans exporter.
 - Tests automatisés réalisés avec PCM synthétique, périphériques simulés et CLI de test. L'exécution du véritable moteur et la capture WASAPI restent à valider sur ton PC Windows.
 
-## Suggestions pendant la réunion
+## Assistant
 
-1. Clique sur **Assistant**, puis **Contexte et IA**. Indique le projet, les objectifs, ton rôle et les informations à garder en tête.
+1. Clique sur **Assistant**, puis **Contexte et IA**. Indique ton nom, ton rôle, le projet et les objectifs : ton nom sert à reconnaître les questions qui te sont adressées.
 2. Choisis l’un de ces clients installés sur Windows.
 
    - **Codex**. Installe le [client Codex](https://learn.chatgpt.com/docs/cli), puis exécute `codex login` et connecte ton compte ChatGPT. Les suggestions utilisent les limites de ton forfait. [Codex avec un compte ChatGPT](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan)
    - **Claude Code**. Installe [Claude Code](https://code.claude.com/docs/en/setup), puis exécute `claude auth login --claudeai`. Les suggestions passent par Claude Haiku et utilisent les limites de ton abonnement. [Utilisation avec un abonnement Claude](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)
    - **Ollama (local)**. Lance [Ollama](https://docs.ollama.com/cli) sur ce PC et entre le nom d’un modèle préalablement téléchargé, tel qu’il apparaît dans `ollama list`. Relevé utilise l’instance locale sur le port standard `11434`. Tu peux [désactiver les fonctions cloud dans les réglages d’Ollama](https://docs.ollama.com/faq).
 
-3. Clique sur **Proposer une idée**. Pendant la capture, coche **Auto** pour recevoir des pistes quand de nouveaux passages ont été transcrits, à intervalle d’au moins 35 secondes. Fermer le volet met la génération en pause.
+### Pendant la réunion
 
-Relevé utilise la connexion enregistrée dans le client choisi, sans clé API à saisir. Avec Codex et Claude Code, Relevé demande ton accord pour chaque réunion avant d’envoyer le contexte, des passages récents et une courte mémoire de l’échange au fournisseur. L’audio reste sur le PC. Relevé garde le contexte et les suggestions en mémoire jusqu’à sa fermeture. La mémoire de la conversation et les suggestions sont réinitialisées à chaque nouvelle réunion.
+- **Auto** repère les questions posées (avec une réponse à dire), les contradictions et les affirmations à vérifier. Une question des participants déclenche une analyse sous 10 secondes environ, le reste attend au moins 35 secondes et assez de texte nouveau.
+- **Résumer 5 min** résume les dernières minutes. **Proposer une idée** cherche une piste.
+- Le champ **Question ou idée** sert à tout le reste : **Demander** (ou Entrée), **Reformuler** en phrase à dire, **Vérifier** sur le web. Champ vide, ces boutons utilisent le passage sélectionné dans la transcription.
+- **Rechercher** (Ctrl+F) trouve un passage sans IA, sans tenir compte des accents ni des majuscules. Entrée et Maj+Entrée passent d’un résultat à l’autre.
+
+### Après la réunion
+
+- **Décisions et actions** extrait les décisions, les actions, les responsables et les échéances. Ce bilan est ajouté en tête de l’export.
+- Le temps de parole s’affiche à côté de « Moi » et « Participants ». Il mesure le son réellement parlé, sans IA. Les voix distantes arrivent mélangées : elles ne peuvent pas être séparées par personne.
+- **Demander** répond à partir de la transcription complète.
+
+### Garde-fous
+
+- Un horodatage cité est cliquable et doit exister dans la transcription. Sans passage source, une décision, une action ou une contradiction est écartée. Un responsable ou une échéance dont les mots n’ont pas été prononcés devient « non précisé ».
+- Une vérification ne cite que des pages réellement renvoyées par la recherche web. Sans source, elle répond « Non vérifié ». Elle demande Codex ou Claude Code.
+- Une IA peut tout de même mal comprendre un passage : clique sur l’horodatage avant de t’appuyer dessus.
+- Pour économiser les tokens, Auto n’envoie que les nouveaux passages et une courte mémoire, et un résumé ou un bilan déjà fait est réaffiché tant que rien n’a changé. Chaque question à **Demander** relit toute la transcription.
+- Un modèle Ollama lit au plus 9 000 caractères : au-delà, Relevé indique à partir de quel moment il a lu.
+
+Relevé utilise la connexion enregistrée dans le client choisi, sans clé API. Avec Codex et Claude Code, il demande ton accord à chaque réunion avant d’envoyer du texte. L’audio reste sur le PC. Le contexte et les réponses restent en mémoire jusqu’à la fermeture, et tout sauf le contexte est effacé à chaque nouvelle réunion.
 
 ## Mises à jour
 
@@ -90,8 +109,8 @@ GitHub Actions lance les tests sous Windows puis publie la version avec son ZIP.
 `updater.py` : numéro de version, détection et installation des mises à jour.
 `theme.py` : couleurs, typographies, icônes et habillage de la fenêtre.
 `engine.py` : enregistrement, conversion audio, appels Handy et export.
-`assistant.py` : préparation du contexte et intégration des trois clients IA.
-`test_engine.py`, `test_updater.py`, `test_app.py` : tests reproductibles du moteur, des mises à jour et du parcours complet (une fenêtre s’ouvre brièvement).
+`assistant.py` : consignes, garde-fous et intégration des trois clients IA.
+`test_engine.py`, `test_assistant.py`, `test_updater.py`, `test_app.py` : tests reproductibles du moteur, des mises à jour et du parcours complet (une fenêtre s’ouvre brièvement).
 
 Une fois les dépendances installées :
 
