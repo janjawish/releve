@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -64,12 +65,16 @@ def require_idle(is_idle):
 
 
 def read(url: str, target, limit: int, is_idle):
+    import certifi
+
     dest = urlsplit(url)
     if dest.scheme != "https" or dest.netloc not in DOWNLOAD_HOSTS:
         raise ValueError("Hôte de mise à jour inattendu.")
     request = urllib.request.Request(url, headers={"User-Agent": "Releve"})
     require_idle(is_idle)
-    with urllib.request.build_opener(GitHubRedirect).open(request, timeout=20) as response:
+    tls = ssl.create_default_context(cafile=certifi.where())
+    opener = urllib.request.build_opener(GitHubRedirect, urllib.request.HTTPSHandler(context=tls))
+    with opener.open(request, timeout=20) as response:
         while block := response.read(1 << 18):
             require_idle(is_idle)
             limit -= len(block)

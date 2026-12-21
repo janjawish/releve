@@ -63,7 +63,7 @@ VSVersionInfo(
     Get-ChildItem -LiteralPath (Join-Path $native 'licenses') | Copy-Item -Destination $asrLicenses -Recurse -Force
     Copy-Item -LiteralPath 'LICENSE-APACHE-2.0.txt','MODELE-VOIX.md' -Destination $licenses -Force
     Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $licenses 'Releve-MIT.txt') -Force
-    $packageFiles = & $Python -c "import importlib.metadata as m, json, pathlib, sys; packages=('numpy','pyaudiowpatch','pypdf','sherpa-onnx','sherpa-onnx-core'); print(json.dumps([(p,str(f),str(f.locate())) for p in packages for f in (m.files(p) or ()) if '.dist-info/licenses/' in f.as_posix()] + [('python','LICENSE.txt',str(pathlib.Path(sys.base_prefix)/'LICENSE.txt'))]))"
+    $packageFiles = & $Python -c "import importlib.metadata as m, json, pathlib, sys; packages=('numpy','pyaudiowpatch','pypdf','sherpa-onnx','sherpa-onnx-core','certifi'); print(json.dumps([(p,str(f),str(f.locate())) for p in packages for f in (m.files(p) or ()) if '.dist-info/licenses/' in f.as_posix()] + [('python','LICENSE.txt',str(pathlib.Path(sys.base_prefix)/'LICENSE.txt'))]))"
     if ($LASTEXITCODE) { throw 'Licences des dépendances introuvables.' }
     foreach ($file in (ConvertFrom-Json -InputObject ($packageFiles -join '') -NoEnumerate)) {
         $relative = $file[1] -replace '^.*?\.dist-info/licenses/', ''

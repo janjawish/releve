@@ -3,3 +3,4 @@ PyAudioWPatch==0.2.12.9
 sherpa-onnx==2.0.4
 sherpa-onnx-core==2.0.4
 pypdf==7.4.2
+certifi==2026.11.20

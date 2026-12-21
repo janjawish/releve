@@ -5,11 +5,14 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import ssl
 import sys
 import tempfile
 import urllib.request
 from urllib.parse import urlsplit
 import wave
+
+import certifi
 
 BUNDLE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 LIBRARY = BUNDLE / "asr" / "transcribe.dll"
@@ -60,7 +63,8 @@ def prepare_model(progress=lambda _: None, source=None) -> Path:
             if not valid_model(draft):
                 raise OSError("Le modèle fourni est incomplet ou modifié.")
         else:
-            opener = urllib.request.build_opener(ModelRedirect)
+            tls = ssl.create_default_context(cafile=certifi.where())
+            opener = urllib.request.build_opener(ModelRedirect, urllib.request.HTTPSHandler(context=tls))
             total, last, digest = 0, -1, hashlib.sha256()
             with opener.open(MODEL_URL, timeout=30) as reply, draft.open("wb") as file:
                 while block := reply.read(1 << 20):

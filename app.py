@@ -29,7 +29,7 @@ from engine import (HandyEngine, MeetingSession, enumerate_devices, export_text,
 from theme import (ICE, INK, LINE, MUTED, PAGE, PRUSSIAN, PRUSSIAN_SOFT, READING, RED, RED_DEEP, RED_TINT, SIDE,
                    UI, UI_LIGHT, UI_STRONG, YELLOW, YELLOW_DEEP, mix, px)
 
-MODEL_LOAD_ERROR = "Impossible de charger les modèles Handy."
+MODEL_LOAD_ERROR = "Impossible de préparer le modèle de transcription."
 AUDIO_SCAN_ERROR = "Impossible de détecter les sources audio."
 NO_SOURCE = "Aucune source"
 HANDY_URL = "https://github.com/cjpais/Handy/releases/latest"
