@@ -75,7 +75,7 @@ class Updates(unittest.TestCase):
         read.assert_not_called()
 
     def test_failed_start_restores_previous_binary(self):
-        target = self.directory / "Releve.exe"
+        target = (self.directory / "Releve.exe").resolve()
         target.write_bytes(b"previous")
         source = self.directory / "download.exe"
         source.write_bytes(self.content)
