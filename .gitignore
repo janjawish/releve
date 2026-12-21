@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+.maj-*/
+Releve.zip
+.env
+.claude-progress.md

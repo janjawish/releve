@@ -1,0 +1,163 @@
+"""Parcours complet dans la vraie fenêtre, avec audio et Handy simulés."""
+import sys
+import tempfile
+import threading
+import time
+import tkinter as tk
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import app
+import updater
+from engine import Device, HandyEngine
+from test_engine import FAKE_CLI, signal
+
+
+class Stream:
+    def __init__(self, callback, rate, channels):
+        self.callback, self.rate, self.channels, self.active = callback, rate, channels, False
+
+    def start_stream(self):
+        self.active = True
+        threading.Thread(target=self.feed, daemon=True).start()
+
+    def feed(self):
+        # Mono microphone speaks, stereo loopback stays silent.
+        data = signal(self.rate, .02, 1) if self.channels == 1 else bytes(self.rate // 50 * 4)
+        while self.active:
+            self.callback(data, 0, {}, 0)
+            time.sleep(.02)
+
+    def is_active(self):
+        return self.active
+
+    def stop_stream(self):
+        self.active = False
+
+    def close(self):
+        pass
+
+
+class Audio:
+    def open(self, **kw):
+        return Stream(kw["stream_callback"], kw["rate"], kw["channels"])
+
+    def terminate(self):
+        pass
+
+
+@unittest.skipUnless(sys.platform == "win32", "Interface Windows")
+class MeetingFlow(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.handy = self.folder / "Handy.exe"
+        stub = self.folder / "stub.py"
+        stub.write_text(FAKE_CLI, encoding="utf-8")
+        microphones = [Device(1, "Micro", 48000, 1, "Moi"), Device(3, "Micro", 48000, 1, "Moi"),
+                       Device(4, "Casque", 48000, 1, "Moi")]
+        speakers = [Device(2, "Casque [Loopback]", 48000, 2, "Participants")]
+        self.errors = []
+        self.release = None
+        for target, name, value in (
+                (app, "SETTINGS", self.folder / "reglages" / "reglages.json"),
+                (app, "find_handy", lambda: str(self.handy) if self.handy.is_file() else ""),
+                (app, "enumerate_devices", lambda: (microphones, speakers, 1, 2)),
+                (app, "HandyEngine", lambda path, model="": HandyEngine(
+                    "", model, command=[sys.executable, str(stub)])),
+                (updater, "check", lambda: self.release),
+                (tk.Tk, "report_callback_exception", lambda *error: self.errors.append(error))):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        modules = patch.dict(sys.modules, {"pyaudiowpatch": SimpleNamespace(PyAudio=Audio, paInt16=8, paContinue=0)})
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    def open(self):
+        window = app.Releve(tk.Tk())
+        self.addCleanup(lambda: self.shut(window))
+        self.wait(window, lambda: window.microphones and not window.model_loading)
+        return window
+
+    def shut(self, window):
+        try:
+            window.root.destroy()
+        except tk.TclError:
+            pass
+
+    def wait(self, window, condition):
+        limit = time.monotonic() + 10
+        while not condition():
+            self.assertLess(time.monotonic(), limit, "délai dépassé")
+            window.root.update()
+            time.sleep(.01)
+
+    def test_first_run_meeting_and_restart(self):
+        window = self.open()
+        self.assertEqual(window.record["state"], "disabled")
+        self.assertTrue(window.download.winfo_manager())
+        self.handy.touch()
+        window.reload.invoke()
+        self.wait(window, lambda: window.models)
+        self.assertFalse(window.download.winfo_manager())
+        self.assertEqual(list(window.microphones), [app.NO_SOURCE, "Micro (1)", "Micro (3)", "Casque"])
+
+        window.mic.set("Casque")
+        self.assertEqual(window.record["state"], "disabled")
+        window.check.invoke()
+        window.record.invoke()
+        self.wait(window, lambda: window.phase == "recording" and "Moi" in window.heard)
+        self.assertEqual(window.trace.itemcget("mute-Participants", "state"), "normal")
+        self.assertEqual(window.trace.itemcget("mute-Moi", "state"), "hidden")
+        self.assertFalse(window.setup.winfo_manager())
+
+        window.stop.invoke()
+        self.wait(window, lambda: window.phase == "idle")
+        self.assertIn("Bonjour, test de réunion.", window.text.get("1.0", "end"))
+        self.assertEqual(window.export["state"], "normal")
+        self.assertTrue(window.setup.winfo_manager())
+        self.assertFalse(window.consent.get())
+        self.shut(window)
+
+        window = self.open()
+        self.assertEqual((window.mic.get(), window.speaker.get(), window.model.get()), ("Casque", "Casque", "Small"))
+        self.assertEqual(self.errors, [])
+
+    def test_update_button_retries_then_restarts(self):
+        self.release = updater.Release("9.0.0", "", "")
+        window = self.open()
+        self.wait(window, lambda: window.update_bar.winfo_manager())
+        self.assertIn("9.0.0", window.update_label["text"])
+        with patch.object(updater, "install", side_effect=OSError("disque plein")):
+            window.update_button.invoke()
+            self.assertEqual(window.start_hint(), "Mise à jour en cours…")
+            self.wait(window, lambda: not window.updating)
+        self.assertEqual(window.notice_detail, "disque plein")
+        self.assertFalse(window.restart)
+        with patch.object(updater, "install") as install:
+            window.update_button.invoke()
+            limit = time.monotonic() + 5
+            while not window.restart and time.monotonic() < limit:
+                window.root.update()
+        install.assert_called_once_with(self.release)
+        with self.assertRaises(tk.TclError):
+            window.root.winfo_exists()
+        self.assertEqual(self.errors, [])
+
+    def test_no_source_is_remembered_and_bad_settings_ignored(self):
+        self.handy.touch()
+        window = self.open()
+        window.mic.set(app.NO_SOURCE)
+        window.save_settings()
+        self.shut(window)
+        self.assertEqual(self.open().mic.get(), app.NO_SOURCE)
+        app.SETTINGS.write_text("{", encoding="utf-8")
+        self.assertEqual(app.load_settings(), {})
+
+
+if __name__ == "__main__":
+    unittest.main()

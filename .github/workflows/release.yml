@@ -1,0 +1,36 @@
+# Un push sur main teste l'application. Si VERSION (updater.py) n'est pas encore publiée, la version sort.
+name: Tests et publication
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m unittest -v
+      - name: Publier la version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(python -c 'import updater; print(updater.VERSION)' | tr -d '\r')"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag est déjà publiée."
+            exit 0
+          fi
+          git archive --format=zip --output=Releve.zip HEAD '*.py' requirements.txt Lancer.bat LISEZ-MOI.md
+          gh release create "$tag" Releve.zip --target "$GITHUB_SHA" --title "Relevé ${tag#v}" --generate-notes
