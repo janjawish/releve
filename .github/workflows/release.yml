@@ -1,36 +1,197 @@
-# Un push sur main teste l'application. Si VERSION (updater.py) n'est pas encore publiée, la version sort.
-name: Tests et publication
-
+name: Vérification et publication
 on:
+  pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
-concurrency: release
+concurrency:
+  group: releve-${{ github.ref }}
 
 jobs:
-  release:
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: bash
+  security:
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt
-      - run: python -m unittest -v
-      - name: Publier la version
+      - name: Gitleaks
+        run: |
+          set -euo pipefail
+          curl --proto '=https' -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/gitleaks_8.30.0_linux_x64.tar.gz -o "$RUNNER_TEMP/gitleaks.tar.gz"
+          echo "79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git --redact
+          "$RUNNER_TEMP/gitleaks" dir --redact --max-target-megabytes 5
+      - name: Semgrep OSS
+        env:
+          SEMGREP_SEND_METRICS: "off"
+        run: |
+          python -m pip install semgrep==1.190.0
+          semgrep scan --config p/python --metrics=off --error
+      - name: Trivy
+        run: |
+          set -euo pipefail
+          curl --proto '=https' -fsSL https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz -o "$RUNNER_TEMP/trivy.tar.gz"
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP" trivy
+          "$RUNNER_TEMP/trivy" fs --scanners vuln,misconfig --severity HIGH,CRITICAL --exit-code 1 .
+
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12.10"
+      - shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PUBLISHER_SHA256: ${{ vars.RELEVE_PUBLISHER_SHA256 }}
+        run: |
+          python -m pip install -r requirements.txt pyinstaller==6.22.3
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m unittest -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./build.ps1 -Python python -PortableOnly -PublisherSha256 "$env:PUBLISHER_SHA256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: portable-non-signe
+          path: dist/Releve-Portable.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: licences
+          path: dist/Licences/
+          if-no-files-found: error
+
+  publish:
+    needs: [build, security]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.RELEVE_PUBLISHER_SHA256 != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY != ''
+    runs-on: windows-latest
+    environment: release-signing
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12.10"
+      - name: Vérifier si le numéro reste à publier
+        id: release
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="v$(python -c 'import updater; print(updater.VERSION)' | tr -d '\r')"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "$tag est déjà publiée."
-            exit 0
-          fi
-          git archive --format=zip --output=Releve.zip HEAD '*.py' requirements.txt Lancer.bat LISEZ-MOI.md
-          gh release create "$tag" Releve.zip --target "$GITHUB_SHA" --title "Relevé ${tag#v}" --generate-notes
+          $version = python -c "from updater import VERSION; print(VERSION)"
+          $tag = "v$version"
+          gh release view $tag *> $null
+          $exists = $LASTEXITCODE -eq 0
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "pe-version=$version.0" >> $env:GITHUB_OUTPUT
+          "exists=$($exists.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - if: steps.release.outputs.exists == 'false'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: portable-non-signe
+          path: to-sign
+      - if: steps.release.outputs.exists == 'false'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: licences
+          path: dist/Licences
+      - if: steps.release.outputs.exists == 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: portable-input
+        with:
+          name: signpath-portable
+          path: to-sign/Releve-Portable.exe
+      - if: steps.release.outputs.exists == 'false'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY }}
+          artifact-configuration-slug: portable
+          github-artifact-id: ${{ steps.portable-input.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          parameters: |
+            version: ${{ toJSON(steps.release.outputs.pe-version) }}
+          output-artifact-directory: signed-portable
+      - if: steps.release.outputs.exists == 'false'
+        name: Préparer Setup et ZIP avec l’exécutable signé
+        shell: pwsh
+        env:
+          PUBLISHER_SHA256: ${{ vars.RELEVE_PUBLISHER_SHA256 }}
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'inno-setup.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $setup
+          $signature = Get-AuthenticodeSignature -LiteralPath $setup
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Pyrsys B\.V\.') { throw "Signature Inno Setup inattendue." }
+          $folder = Join-Path $env:RUNNER_TEMP 'Inno'
+          $process = Start-Process $setup -ArgumentList @('/VERYSILENT','/NORESTART','/CURRENTUSER','/NOICONS',"/DIR=$folder") -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode) { throw "Inno Setup : $($process.ExitCode)" }
+          ./build.ps1 -Python python -Compiler (Join-Path $folder 'ISCC.exe') -PublisherSha256 "$env:PUBLISHER_SHA256" -SignedPortable (Join-Path (Get-Location) 'signed-portable/Releve-Portable.exe')
+      - if: steps.release.outputs.exists == 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: setup-input
+        with:
+          name: signpath-setup
+          path: dist/Releve-Setup.exe
+      - if: steps.release.outputs.exists == 'false'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY }}
+          artifact-configuration-slug: setup
+          github-artifact-id: ${{ steps.setup-input.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          parameters: |
+            version: ${{ toJSON(steps.release.outputs.pe-version) }}
+          output-artifact-directory: signed-setup
+      - if: steps.release.outputs.exists == 'false'
+        name: Valider les fichiers signés et publier
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          PUBLISHER_SHA256: ${{ vars.RELEVE_PUBLISHER_SHA256 }}
+          PE_VERSION: ${{ steps.release.outputs.pe-version }}
+        run: |
+          Copy-Item -LiteralPath 'signed-setup/Releve-Setup.exe' -Destination 'dist/Releve-Setup.exe' -Force
+          foreach ($file in 'dist/Releve-Setup.exe','dist/Releve-Portable.exe') {
+            $s = Get-AuthenticodeSignature -LiteralPath $file
+            if ($s.Status -ne 'Valid' -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($s.SignerCertificate.RawData)) -ne $env:PUBLISHER_SHA256) {
+              throw "Signature invalide : $file"
+            }
+            $v = (Get-Item -LiteralPath $file).VersionInfo
+            # Inno Setup pads the version resource strings with spaces.
+            if ($v.ProductName.Trim() -ne 'Releve' -or $v.ProductVersion.Trim() -ne $env:PE_VERSION -or $v.FileVersion.Trim() -ne $env:PE_VERSION) {
+              throw "Métadonnées PE inattendues : $file"
+            }
+          }
+          $defender = Join-Path $env:ProgramData 'Microsoft/Windows Defender/Platform/CurrentVersion/MpCmdRun.exe'
+          if (!(Test-Path -LiteralPath $defender)) { throw "Microsoft Defender indisponible sur le runner." }
+          foreach ($file in 'dist/Releve-Setup.exe','dist/Releve-Portable.exe','dist/Releve.zip') {
+            & $defender -Scan -ScanType 3 -File (Resolve-Path -LiteralPath $file).Path
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          gh release create $env:RELEASE_TAG dist/Releve-Setup.exe dist/Releve-Portable.exe dist/Releve.zip --target $env:GITHUB_SHA --title "Relevé $env:RELEASE_TAG" --generate-notes --notes "[Code signing policy](https://github.com/janjawish/releve#code-signing-policy)"
+          exit $LASTEXITCODE

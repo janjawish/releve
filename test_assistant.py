@@ -61,8 +61,12 @@ class Grounding(unittest.TestCase):
         answer = json.dumps({"verdict": "confirmé", "explication": "Oui.", "sources": [
             {"titre": "Vraie", "url": "https://a.fr/x"}, {"titre": "Inventée", "url": "https://b.fr/y"}]})
         for name, events in (
-                ("claude", [{"type": "assistant", "message": "https://b.fr/y"},
-                            {"type": "user", "message": {"content": 'Links: [{"title":"T","url":"https://a.fr/x"}]'}},
+                ("claude", [{"type": "assistant", "message": {"content": [
+                                {"type": "tool_use", "name": "WebSearch", "id": "search1"}]}},
+                            {"type": "user", "message": {"content": [
+                                {"type": "text", "text": 'Links: [{"url":"https://b.fr/y"}]'},
+                                {"type": "tool_result", "tool_use_id": "search1",
+                                 "content": 'Links: [{"title":"T","url":"https://a.fr/x"}]'}]}},
                             {"type": "result", "result": answer}]),
                 ("codex", [{"type": "item.completed", "item": {"type": "web_search", "results": [{"url": "https://a.fr/x"}]}},
                            {"type": "item.completed", "item": {"type": "agent_message", "text": answer}}])):

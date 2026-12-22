@@ -1,6 +1,7 @@
 """Interface Windows de Relevé."""
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import os
@@ -12,23 +13,35 @@ import time
 import tkinter as tk
 import webbrowser
 from bisect import bisect_right
+from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from uuid import uuid4
 
 import assistant as ai
+import asr
+import history
 import theme
 import updater
-from engine import HandyEngine, MeetingSession, enumerate_devices, export_text, find_handy, fold, speaking_time, stamp
+from documents import read_pdf, relevant, terms
+from engine import (HandyEngine, MeetingSession, enumerate_devices, export_text, find_handy, fold, remove_old_audio,
+                    speaking_time, stamp)
 from theme import (ICE, INK, LINE, MUTED, PAGE, PRUSSIAN, PRUSSIAN_SOFT, READING, RED, RED_DEEP, RED_TINT, SIDE,
                    UI, UI_LIGHT, UI_STRONG, YELLOW, YELLOW_DEEP, mix, px)
 
-MODEL_LOAD_ERROR = "Impossible de charger les modèles Handy."
+MODEL_LOAD_ERROR = "Impossible de préparer le modèle de transcription."
 AUDIO_SCAN_ERROR = "Impossible de détecter les sources audio."
 NO_SOURCE = "Aucune source"
 HANDY_URL = "https://github.com/cjpais/Handy/releases/latest"
 SETTINGS = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Releve" / "reglages.json"
 TRACE_HEIGHT = 56
 MARGIN = 84  # Transcript margin that holds the timecodes.
+SAVE_SECONDS = 3
+UPDATE_SECONDS = 6 * 60 * 60
+SHORTCUTS = (("F9", "Démarrer ou arrêter la réunion"), ("Ctrl+F", "Rechercher dans la réunion"),
+             ("Ctrl+N", "Nouvelle réunion"),
+             ("Ctrl+O", "Historique"), ("Ctrl+J", "Assistant"), ("Ctrl+M", "Fenêtre flottante"),
+             ("Ctrl+S", "Exporter en .txt"), ("Ctrl+Maj+C", "Copier toute la transcription"), ("F1", "Cette aide"))
 
 
 def load_settings():
@@ -52,6 +65,9 @@ class Releve:
         self.session = None
         self.phase = "idle"
         self.model_loading = False
+        self.model_progress = None
+        self.bundled = getattr(sys, "frozen", False)
+        self.local_model = None
         self.audio_loading = False
         self.capture_supported = sys.platform == "win32"
         self.completed = False
@@ -60,6 +76,11 @@ class Releve:
         self.pending = 0
         self.failures = 0
         self.saved = True
+        self.save_due = 0.0
+        self.meeting = None  # What the history file holds, and its path.
+        self.meeting_path = None
+        self.names = {}  # Voice as heard -> name given by the user.
+        self.mini = None
         self.error = ""
         self.model_error = ""
         self.audio_error = ""
@@ -74,12 +95,16 @@ class Releve:
         self.heard = set()
         self.active_sources = set()
         self.release = None
+        self.update_deferred = False
+        self.next_update_check = 0.0
         self.updating = False
         self.restart = False
         self.animations = {}
+        self.poll_after = self.trace_after = None
         saved = load_settings()
         handy = saved.get("handy", "")
-        self.path = tk.StringVar(value=handy if Path(handy).is_file() else find_handy())
+        self.path = tk.StringVar(value=str(asr.LIBRARY) if self.bundled else
+                                 handy if Path(handy).is_file() else find_handy())
         self.model = tk.StringVar(value=saved.get("modele", ""))
         self.mic = tk.StringVar(value=saved.get("micro", ""))
         self.speaker = tk.StringVar(value=saved.get("son", ""))
@@ -93,6 +118,7 @@ class Releve:
         root.minsize(px(800), px(600))
         root.configure(bg=PAGE)
         root.protocol("WM_DELETE_WINDOW", self.close)
+        root.bind("<Destroy>", self.cancel_timers, add="+")
         self.style()
         self.build()
         if saved.get("ia") in ai.PROVIDERS:
@@ -100,13 +126,29 @@ class Releve:
             self.assistant.model = saved.get("modele_ollama", "")
             self.assistant.show_placeholder()
             self.assistant.set_status()
+        selected = saved.get("reunion", "")
+        if selected and Path(selected).name == selected and Path(selected).suffix == history.SUFFIX:
+            path = history.FOLDER / selected
+            try:
+                meeting = history.load(path)
+            except (OSError, ValueError, TypeError):
+                pass
+            else:
+                self.open_meeting(path, meeting)
         if self.capture_supported:
             self.refresh_devices()
             if self.path.get():
                 self.load_models()
         self.update_actions()
-        threading.Thread(target=self.check_update, daemon=True).start()
-        self.root.after(100, self.poll)
+        self.resume_update_check()
+        threading.Thread(target=remove_old_audio, daemon=True).start()
+        self.poll_after = self.root.after(100, self.poll)
+
+    def cancel_timers(self, event):
+        if event.widget is self.root:
+            for timer in (self.poll_after, self.trace_after, self.feedback_timer, *self.animations.values()):
+                if timer:
+                    self.root.after_cancel(timer)
 
     def style(self):
         style = ttk.Style(self.root)
@@ -223,8 +265,16 @@ class Releve:
         workspace.rowconfigure(0, weight=1)
         self.build_setup(workspace)
         self.build_page(workspace)
-        self.root.bind("<Control-s>", lambda _: self.export_file())
-        self.root.bind("<Control-f>", lambda _: self.open_search())
+        self.root.bind("<Map>", lambda event: self.close_mini() if event.widget is self.root else None)
+        for key, command in (("<F9>", self.toggle), ("<Control-f>", self.open_search), ("<Control-o>", self.open_history),
+                             ("<Control-n>", self.new_meeting),
+                             ("<Control-j>", self.toggle_assistant), ("<Control-m>", self.toggle_mini),
+                             ("<Control-s>", self.export_file), ("<Control-Shift-C>", self.copy_text),
+                             ("<F1>", self.show_shortcuts)):
+            self.root.bind(key, lambda _, command=command: command())
+
+    def show_shortcuts(self):
+        messagebox.showinfo("Raccourcis clavier", "\n".join(f"{key} : {what}" for key, what in SHORTCUTS), parent=self.root)
 
     def build_band(self):
         """The instrument: state, live trace of both voices, clock, stop."""
@@ -286,14 +336,15 @@ class Releve:
         self.audio_refresh = self.button(settings, "Actualiser les sources", self.refresh_devices,
                                          icon="refresh", bg=SIDE)
         self.audio_refresh.pack(anchor="w", pady=(px(2), 0))
-        self.heading(settings, "Modèle Handy").pack(fill="x", pady=(px(12), px(4)))
+        self.heading(settings, "Modèle de transcription").pack(fill="x", pady=(px(12), px(4)))
         self.model_box = self.combo(settings, self.model)
         handy = tk.Frame(settings, bg=SIDE)
         handy.pack(fill="x", pady=(px(3), 0))
         self.reload = self.button(handy, "Actualiser", self.load_models, icon="refresh", bg=SIDE)
         self.reload.pack(side="left")
         self.choose = self.button(handy, "Choisir Handy.exe", self.choose_handy, icon="folder", bg=SIDE)
-        self.choose.pack(side="right")
+        if not self.bundled:
+            self.choose.pack(side="right")
         self.download = self.button(settings, "Télécharger Handy", lambda: webbrowser.open(HANDY_URL),
                                     kind="solid", icon="save", bg=SIDE)
 
@@ -304,6 +355,7 @@ class Releve:
         self.check.pack(fill="x")
         self.record = self.button(actions, "Démarrer la réunion", self.toggle, kind="primary", icon="record", bg=SIDE)
         self.record.pack(fill="x", pady=(px(6), px(4)))
+        self.new_button = self.button(actions, "Nouvelle réunion", self.new_meeting, bg=SIDE)
         self.guide = self.label(actions, color=MUTED, size=9, bg=SIDE, wraplength=px(260))
         self.guide.pack(fill="x")
 
@@ -317,8 +369,9 @@ class Releve:
         toolbar.grid(row=0, column=0, sticky="ew")
         self.count = self.label(toolbar, color=MUTED)
         self.count.pack(side="left", padx=px(4))
-        self.latest = self.button(toolbar, "Aller à la fin", self.scroll_to_latest, icon="down")
-        self.latest.pack(side="right")
+        self.voices_button = self.button(toolbar, "", self.name_voices)
+        self.mini_button = self.button(toolbar, "Flottante", self.toggle_mini, icon="window")
+        self.history_button = self.button(toolbar, "Historique", self.open_history, icon="clock")
         self.assistant_toggle = self.button(toolbar, "Assistant", self.toggle_assistant, icon="talk")
         self.assistant_toggle.pack(side="right", padx=(0, px(4)))
 
@@ -346,6 +399,7 @@ class Releve:
                             inactiveselectbackground=SIDE, cursor="xterm", width=1, height=1)
         self.scrollbar = ttk.Scrollbar(body, orient="vertical", command=self.text.yview)
         self.scrollbar.pack(side="right", fill="y", padx=px(3), pady=px(4))
+        self.latest = self.button(body, "Aller à la fin", self.scroll_to_latest, icon="down", bg=SIDE)
         self.text.configure(yscrollcommand=self.on_scroll)
         self.text.pack(fill="both", expand=True)
         # Timecodes hang in the margin, speech keeps a single reading edge.
@@ -378,7 +432,7 @@ class Releve:
         self.update_bar = tk.Frame(footer, bg=SIDE, padx=px(24), pady=px(5))
         self.update_label = self.label(self.update_bar, bg=SIDE)
         self.update_label.pack(side="left", fill="x", expand=True)
-        self.update_button = self.button(self.update_bar, "Mettre à jour", self.install_update,
+        self.update_button = self.button(self.update_bar, "Installer maintenant", self.install_update,
                                          kind="primary", icon="save", bg=SIDE)
         self.update_button.pack(side="right")
 
@@ -421,8 +475,10 @@ class Releve:
 
     def on_scroll(self, first, last):
         self.scrollbar.set(first, last)
-        if hasattr(self, "latest"):
-            self.enable(self.latest, float(last) < .999)
+        if float(last) < .999:
+            self.latest.place(relx=1, rely=1, x=-px(22), y=-px(8), anchor="se")
+        else:
+            self.latest.place_forget()
 
     def scroll_to_latest(self):
         self.text.tag_remove("sel", "1.0", "end")
@@ -475,13 +531,330 @@ class Releve:
 
     def show_speaking_time(self):
         totals = speaking_time(self.lines) if self.completed else {}
+        mine = totals.get("Moi", 0) / sum(totals.values()) if totals else 0
         for source, label in self.legend.items():
-            share = f"  {totals[source] / sum(totals.values()):.0%}".replace("%", " %") if totals else ""
+            share = f"  {mine if source == 'Moi' else 1 - mine:.0%}".replace("%", " %") if totals else ""
             label.configure(text=source + share, width=18 if share else 12)
 
     def toggle_assistant(self):
         self.assistant.toggle()
         self.assistant_toggle.configure(text="Masquer" if self.assistant.visible else "Assistant")
+
+    def dialog(self, title, width, height):
+        dialog = tk.Toplevel(self.root, padx=px(24), pady=px(20), bg=PAGE)
+        dialog.title(title)
+        dialog.transient(self.root)
+        dialog.minsize(px(width), px(height))
+        dialog.grab_set()
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        self.label(dialog, title, size=20, family=UI_STRONG, color=PRUSSIAN).pack(fill="x", pady=(0, px(10)))
+        return dialog
+
+    def name_voices(self):
+        """Put a name on each voice. The same name twice joins two voices heard as different."""
+        people = list(dict.fromkeys(line.source for line in self.lines if line.source != "Moi"))
+        if not people:
+            return
+        dialog = self.dialog("Qui parle ?", 420, 200)
+        self.label(dialog, "Les voix sont distinguées automatiquement, avec des erreurs possibles. Donne le même nom "
+                   "à deux voix pour les réunir.", size=9, color=MUTED, wraplength=px(400)).pack(fill="x", pady=(0, px(8)))
+        totals = speaking_time(self.lines)
+        fields = {}
+        for person in people:
+            row = tk.Frame(dialog, bg=PAGE)
+            row.pack(fill="x", pady=px(3))
+            fields[person] = ttk.Entry(row, font=(UI, 11), width=24)
+            fields[person].insert(0, person)
+            fields[person].pack(side="left", fill="x", expand=True)
+            share = f"{totals[person] / sum(totals.values()):.0%}".replace("%", " %") if totals else ""
+            self.label(row, share, color=MUTED, width=6).pack(side="right", padx=(px(8), 0))
+            first = next(stamp(line.start) for line in self.lines if line.source == person)
+            self.button(row, first, lambda first=first: self.show_passage(first)).pack(side="right", padx=(px(8), 0))
+
+        def apply(_=None):
+            self.rename({person: " ".join(field.get().split())[:40] or person for person, field in fields.items()})
+            dialog.destroy()
+
+        buttons = tk.Frame(dialog, bg=PAGE)
+        buttons.pack(fill="x", pady=(px(12), 0))
+        self.button(buttons, "Appliquer", apply, kind="primary").pack(side="right")
+        self.button(buttons, "Annuler", dialog.destroy).pack(side="right", padx=(0, px(6)))
+        for field in fields.values():
+            field.bind("<Return>", apply)
+        fields[people[0]].focus_set()
+        fields[people[0]].selection_range(0, "end")
+
+    def rename(self, names):
+        names = {old: new for old, new in names.items() if new != old}
+        if not names:
+            return
+
+        def renamed(line):
+            return replace(line, source=names.get(line.source, line.source))
+
+        # Passages still being transcribed arrive with the voice as heard.
+        voices = {**names, **{voice: names.get(name, name) for voice, name in self.names.items()}}
+        helper = self.assistant
+        helper.sent = {renamed(line) for line in helper.sent}
+        helper.shown.clear()
+        helper.report = re.sub("|".join(rf"\b{re.escape(old)}\b" for old in names), lambda m: names[m[0]], helper.report)
+        lines, view = [renamed(line) for line in self.lines], self.text.yview()[0]
+        self.clear_text()
+        self.names = {}  # Already applied to these passages.
+        self.show_lines(lines)
+        self.names = voices
+        self.saved = False
+        self.text.yview_moveto(view)
+
+    def open_history(self):
+        if self.phase != "idle":
+            return
+        if not self.autosave():
+            return
+        dialog = self.dialog("Historique", 640, 420)
+        query = tk.StringVar(dialog)
+        search = ttk.Entry(dialog, textvariable=query, font=(UI, 11))
+        search.pack(fill="x", pady=(0, px(10)))
+        buttons = tk.Frame(dialog, bg=PAGE)
+        buttons.pack(side="bottom", fill="x", pady=(px(12), 0))
+        body = tk.Frame(dialog, bg=PAGE)
+        body.pack(fill="both", expand=True)
+        table = ttk.Treeview(body, columns=("date", "duree", "passage"), show="headings", selectmode="browse", height=12)
+        for column, title, width in (("date", "Date", 130), ("duree", "Durée", 80), ("passage", "Passage", 400)):
+            table.heading(column, text=title, anchor="w")
+            table.column(column, width=px(width), stretch=column == "passage", anchor="w")
+        bar = ttk.Scrollbar(body, orient="vertical", command=table.yview)
+        bar.pack(side="right", fill="y")
+        table.configure(yscrollcommand=bar.set)
+        table.pack(fill="both", expand=True)
+        empty = self.label(buttons, color=MUTED)
+        empty.pack(side="left")
+        meetings = {}
+        loading = True
+
+        def show(*_):
+            table.delete(*table.get_children())
+            needle = fold(query.get().strip())
+            for key, (_, meeting, texts) in meetings.items():
+                found = next((i for i, text in enumerate(texts) if needle in text), None)
+                context = meeting.context.splitlines()
+                if found is None and needle not in fold(meeting.context):
+                    continue
+                begun = meeting.begun
+                preview = next((text.strip() for text in context if text.strip()), "")
+                if found is not None and (needle or not preview):
+                    line = meeting.lines[found]
+                    preview = f"{line.source} : {line.text}"
+                if not preview and meeting.documents:
+                    preview = meeting.documents[0].name
+                table.insert("", "end", key, values=(f"{begun[8:10]}/{begun[5:7]}/{begun[:4]} {begun[11:16]}",
+                                                     "Brouillon" if meeting.draft else stamp(meeting.seconds),
+                                                     preview or "Aucun passage"))
+            rows = table.get_children()
+            empty.configure(text="Chargement…" if loading else "" if rows else
+                            "Aucun résultat" if meetings else "Aucune réunion enregistrée")
+            if rows:
+                table.selection_set(rows[0])
+                table.focus(rows[0])
+            self.enable(opening, bool(rows))
+            self.enable(deleting, bool(rows))
+
+        def open_selected(_=None):
+            if table.selection():
+                (path, meeting, texts), words = meetings[table.selection()[0]], query.get().strip()
+                dialog.destroy()
+                self.open_meeting(path, meeting)
+                if words and any(fold(words) in text for text in texts):
+                    self.open_search()
+                    self.query.set(words)
+
+        def delete(_=None):
+            if table.selection() and messagebox.askyesno(
+                    "Supprimer la réunion", "Supprimer définitivement cette réunion de l’historique ?", parent=dialog):
+                key = table.selection()[0]
+                try:
+                    meetings[key][0].unlink(missing_ok=True)
+                except OSError as exc:
+                    messagebox.showerror("Suppression impossible", str(exc), parent=dialog)
+                    return
+                if meetings.pop(key)[0] == self.meeting_path:
+                    self.clear_meeting()
+                    self.show_speaking_time()
+                    self.update_actions()
+                    self.save_settings()
+                show()
+
+        opening = self.button(buttons, "Ouvrir", open_selected, kind="primary")
+        opening.pack(side="right")
+        deleting = self.button(buttons, "Supprimer", delete)
+        deleting.pack(side="right", padx=(0, px(6)))
+        query.trace_add("write", show)
+        table.bind("<Double-1>", open_selected)
+        table.bind("<Return>", open_selected)
+        table.bind("<Delete>", delete)
+        search.bind("<Return>", open_selected)
+        search.bind("<Down>", lambda _: table.focus_set())
+        show()
+        search.focus_set()
+
+        def loaded(found, _):
+            nonlocal loading
+            if dialog.winfo_exists():
+                meetings.update(found)
+                loading = False
+                show()
+
+        def read_history():
+            found = {str(path): (path, meeting, [fold(f"{line.source} {line.text}") for line in meeting.lines])
+                     for path, meeting in history.everything()}
+            self.events.put(("loaded", (loaded, found, "")))
+
+        threading.Thread(target=read_history, daemon=True).start()
+
+    def open_meeting(self, path, meeting):
+        self.clear_meeting()
+        self.meeting, self.meeting_path = meeting, path
+        self.show_lines(meeting.lines)
+        self.names = meeting.names
+        self.assistant.context = meeting.context
+        self.assistant.documents = meeting.documents[:]
+        self.assistant.report = meeting.report
+        self.duration = meeting.seconds
+        self.completed = not meeting.draft
+        self.consent.set(False)
+        self.text.yview_moveto(0)
+        self.show_speaking_time()
+        self.update_actions()
+        self.save_settings()
+
+    def create_draft(self):
+        self.meeting = history.Meeting(time.strftime("%Y-%m-%d %H:%M:%S"), draft=True)
+        name = f"{time.strftime('%Y-%m-%d-%H%M%S')}-{uuid4().hex}{history.SUFFIX}"
+        self.meeting_path = history.FOLDER / name
+
+    def new_meeting(self):
+        if self.phase != "idle" or self.updating or not self.autosave():
+            return
+        self.clear_meeting()
+        self.consent.set(False)
+        self.save_settings()
+        self.show_speaking_time()
+        self.update_actions()
+        self.assistant.configure()
+
+    def show_lines(self, lines):
+        self.lines = sorted(lines, key=lambda line: (line.start, line.source))
+        headings, content = [], []
+        number = 1
+        for line in self.lines:
+            headings.append(f"{number}.0")
+            content.extend(self.line_parts(line, ("speech",)))
+            number += 3 + line.text.count("\n")
+        if content:
+            # An archive can hold thousands of passages. One edit avoids redrawing each one.
+            self.text.configure(state="normal")
+            self.text.insert("1.0", *content)
+            self.line_marks = [f"passage-{i}" for i in range(len(headings))]
+            for mark, index in zip(self.line_marks, headings):
+                self.text.mark_set(mark, index)
+            self.text.configure(state="disabled")
+        self.show_speaking_time()
+        self.update_actions()
+
+    def clear_text(self):
+        self.lines.clear()
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        if self.line_marks:
+            for mark in self.line_marks:
+                if timer := self.animations.pop(mark, None):
+                    self.root.after_cancel(timer)
+                    self.text.tag_delete(mark)
+            self.text.mark_unset(*self.line_marks)
+        self.line_marks.clear()
+        self.text.configure(state="disabled")
+
+    def clear_meeting(self):
+        self.lines = []  # The previous list belongs to the meeting it was saved with.
+        self.clear_text()
+        self.trace.delete("trace")
+        self.names = {}
+        self.meeting = self.meeting_path = None
+        self.completed = False
+        self.saved = True
+        self.error = ""
+        self.duration = 0
+        self.root.focus_set()
+        self.notice()
+        self.clear_feedback()
+        self.close_search()
+        self.assistant.reset()
+        self.assistant.context = ""
+        self.assistant.documents = []
+
+    def autosave(self):
+        """Keep the history file current. False when the meeting only exists in memory."""
+        if self.saved or not self.meeting_path:
+            return self.saved
+        self.save_due = time.monotonic() + SAVE_SECONDS
+        meeting = self.meeting
+        meeting.seconds = max(self.duration, max((line.end for line in self.lines), default=0))
+        meeting.lines, meeting.names, meeting.report = self.lines, self.names, self.assistant.report
+        meeting.context, meeting.documents = self.assistant.context, self.assistant.documents[:]
+        try:
+            history.save(self.meeting_path, meeting)
+        except OSError as exc:
+            self.save_due += 30
+            self.notice("La sauvegarde automatique a échoué. Exporte la transcription.", str(exc), self.audio_folder)
+            return False
+        self.saved = True
+        self.update_feedback()
+        return True
+
+    def toggle_mini(self):
+        """A small window above the call. Its texts are views of this window's texts, not copies."""
+        if self.mini:
+            self.root.deiconify()  # Closes it: see <Map>.
+            return
+        mini = self.mini = tk.Toplevel(self.root, bg=PAGE)
+        mini.title("Relevé")
+        mini.attributes("-topmost", True)
+        width, height = px(400), px(300)
+        mini.geometry(f"{width}x{height}+{self.root.winfo_screenwidth() - width - px(24)}+{px(24)}")
+        mini.minsize(px(300), px(180))
+        mini.protocol("WM_DELETE_WINDOW", self.root.deiconify)
+        mini.bind("<F9>", lambda _: self.toggle())
+        mini.bind("<Control-m>", lambda _: self.toggle_mini())
+        bar = tk.Frame(mini, bg=SIDE, padx=px(12), pady=px(4))
+        bar.pack(fill="x")
+        self.mini_state = self.label(bar, color=PRUSSIAN, bg=SIDE)
+        self.mini_state.pack(side="left")
+        self.button(bar, "Agrandir", self.root.deiconify, bg=SIDE).pack(side="right")
+        self.mini_stop = self.button(bar, "Arrêter", self.toggle, bg=SIDE)
+        self.mini_stop.pack(side="right", padx=(0, px(4)))
+        self.mini_views = []
+        for source, ground in ((self.text, PAGE), (self.assistant.text, SIDE))[:1 + self.assistant.visible]:
+            view = tk.Text.__new__(tk.Text)  # tkinter has no class for a peer of a Text.
+            tk.BaseWidget._setup(view, mini, {})
+            self.root.tk.call(source._w, "peer", "create", view._w)
+            view.configure(bg=ground, fg=INK, font=(READING, 10), wrap="word", relief="flat", state="disabled", width=1,
+                           height=1, padx=px(12), pady=px(6), tabs=(px(MARGIN),), highlightthickness=0,
+                           selectbackground=ICE, selectforeground=INK, takefocus=False)
+            view.pack(fill="both", expand=True)
+            self.mini_views.append(view)
+        self.root.iconify()
+        self.update_mini()
+        self.mini_views[0].yview_moveto(1)
+
+    def update_mini(self):
+        if self.mini:
+            self.mini_state.configure(text=f"{stamp(self.duration)}   {self.state_label['text']}")
+            self.enable(self.mini_stop, self.phase in ("starting", "recording"))
+
+    def close_mini(self):
+        if self.mini:
+            self.mini.destroy()
+            self.mini = None
 
     def notice(self, text="", detail="", folder=None):
         self.notice_detail = detail
@@ -499,17 +872,29 @@ class Releve:
             self.notice_bar.pack_forget()
 
     def check_update(self):
+        def is_idle():
+            return self.phase == "idle"
+
         try:
-            if release := updater.check():
+            if release := updater.check(is_idle):
+                updater.fetch(release, is_idle)
                 self.events.put(("update", release))
+        except InterruptedError:
+            self.events.put(("update_deferred", None))
         except Exception:
             pass  # Offline or GitHub unavailable: the next start checks again.
+
+    def resume_update_check(self):
+        if self.phase == "idle" and not self.release and (self.update_deferred or time.monotonic() >= self.next_update_check):
+            self.update_deferred = False
+            self.next_update_check = time.monotonic() + UPDATE_SECONDS
+            threading.Thread(target=self.check_update, daemon=True).start()
 
     def install_update(self):
         if self.phase != "idle" or self.updating:
             return
-        if not self.saved and not messagebox.askyesno(
-                "Mettre à jour Relevé", "Relevé va redémarrer et la transcription n’a pas été exportée. Continuer quand même ?",
+        if not self.autosave() and not messagebox.askyesno(
+                "Mettre à jour Relevé", "Relevé va redémarrer et la transcription n’est pas enregistrée. Continuer quand même ?",
                 parent=self.root):
             return
         self.updating = True
@@ -517,7 +902,7 @@ class Releve:
 
         def run():
             try:
-                updater.install(self.release)
+                updater.install(self.release, restart=True)
             except Exception as exc:
                 self.events.put(("update_error", str(exc)))
             else:
@@ -554,11 +939,11 @@ class Releve:
     def load_models(self):
         if self.phase != "idle" or self.model_loading:
             return
-        if not Path(self.path.get()).is_file():
+        if not self.bundled and not Path(self.path.get()).is_file():
             self.path.set(find_handy())
         path = self.path.get()
         self.model_error = ""
-        if not path or not Path(path).is_file():
+        if not self.bundled and (not path or not Path(path).is_file()):
             self.models = {}
             self.model_box.configure(values=[])
             self.model.set("")
@@ -566,11 +951,18 @@ class Releve:
             self.update_actions()
             return
         self.model_loading = True
+        self.model_progress = None
         self.update_actions()
 
         def run():
             try:
-                self.events.put(("models", HandyEngine(path).downloaded_models()))
+                if self.bundled:
+                    if not asr.LIBRARY.is_file():
+                        raise OSError("Le moteur de transcription est manquant. Réinstalle Relevé.")
+                    self.local_model = asr.prepare_model(lambda n: self.events.put(("model_progress", n)))
+                    self.events.put(("models", [asr.MODEL_INFO]))
+                else:
+                    self.events.put(("models", HandyEngine(path).downloaded_models()))
             except Exception as exc:
                 self.events.put(("model_error", str(exc)))
 
@@ -617,6 +1009,9 @@ class Releve:
         if self.updating:
             return "Mise à jour en cours…"
         if self.model_loading:
+            if self.bundled:
+                return ("Préparation du modèle local…" if self.model_progress is None else
+                        f"Téléchargement du modèle local · {self.model_progress} %")
             return "Recherche des modèles Handy…"
         if self.audio_loading:
             return "Détection des sources audio…"
@@ -656,6 +1051,7 @@ class Releve:
         if idle:
             blocker = self.start_hint()
             self.enable(self.record, not blocker)
+            self.record.configure(text="Démarrer une nouvelle réunion" if self.completed else "Démarrer la réunion")
             self.guide.configure(text=blocker or "Tout est prêt pour démarrer.")
             if self.completed and self.error:
                 status, color = "Terminée avec avertissement", mix(RED, PAGE, .45)
@@ -680,13 +1076,22 @@ class Releve:
         if idle:
             self.stop.pack_forget()
             self.setup.grid()
+            self.mini_button.pack_forget()
+            self.history_button.pack(side="right")
+            if self.meeting:
+                self.new_button.pack(fill="x", before=self.guide)
+            else:
+                self.new_button.pack_forget()
+            self.enable(self.new_button, not self.updating)
         else:
             self.setup.grid_remove()
+            self.history_button.pack_forget()
+            self.mini_button.pack(side="right")
             self.stop.pack(side="right", padx=(px(18), 0), before=self.timing)
 
         if self.release and idle:
             self.update_label.configure(text="Installation, Relevé va redémarrer…" if self.updating
-                                        else f"Relevé {self.release.version} est disponible.")
+                                        else f"Relevé {self.release.version} est prêt. Il s’installera à la fermeture.")
             self.enable(self.update_button, not self.updating)
             self.update_bar.pack(fill="x", before=self.feedback.master)
         else:
@@ -699,8 +1104,15 @@ class Releve:
             self.empty.place_forget()
             count = len(self.lines)
             self.count.configure(text=f"{count} passage" if count == 1 else f"{count} passages")
+            people = len({line.source for line in self.lines} - {"Moi"})
+            self.voices_button.configure(text=f"{people} voix")
+            if people:
+                self.voices_button.pack(side="left")
+            else:
+                self.voices_button.pack_forget()
         else:
             self.count.configure(text="")
+            self.voices_button.pack_forget()
             if self.phase == "starting":
                 title, hint = "Préparation de la capture", "Relevé ouvre les sources audio sélectionnées."
             elif self.phase == "recording":
@@ -726,11 +1138,12 @@ class Releve:
             return
         if self.phase != "idle" or self.start_hint():
             return
-        if not self.saved and not messagebox.askyesno(
-                "Nouvelle réunion", "La transcription actuelle n’a pas été exportée. Commencer une nouvelle réunion ?",
+        if not self.autosave() and not messagebox.askyesno(
+                "Nouvelle réunion", "La transcription actuelle n’est pas enregistrée. Commencer une nouvelle réunion ?",
                 parent=self.root):
             return
-        engine = HandyEngine(self.path.get(), self.models[self.model.get()]["id"])
+        engine = (asr.BundledEngine(self.local_model) if self.bundled
+                  else HandyEngine(self.path.get(), self.models[self.model.get()]["id"]))
         try:
             session = MeetingSession(engine, self.selected_devices(), self.events)
             session.start()
@@ -738,42 +1151,40 @@ class Releve:
             self.notice("Impossible de démarrer la réunion.", str(exc))
             return
 
-        self.save_settings()
         self.session = session
         self.phase = "starting"
         self.heard.clear()
         self.active_sources = {device.source for device in session.devices}
-        self.trace.delete("trace")
-        self.root.focus_set()
+        if self.meeting and self.meeting.draft:
+            self.assistant.reset()
+        else:
+            self.clear_meeting()
+            self.create_draft()
+        self.meeting.draft = False
+        self.saved = False
+        self.save_due = 0.0
+        self.save_settings()
         self.completed = False
         self.pending = 0
         self.failures = 0
-        self.saved = True
-        self.error = ""
-        self.duration = 0
         self.started = None
         self.set_clock()
-        self.lines.clear()
-        self.text.configure(state="normal")
-        self.text.delete("1.0", "end")
-        if self.line_marks:
-            self.text.mark_unset(*self.line_marks)
-        self.line_marks.clear()
-        self.text.configure(state="disabled")
-        self.notice()
-        self.clear_feedback()
-        self.close_search()
         self.show_speaking_time()
-        self.assistant.reset()
+        self.keep_awake(True)
         self.update_actions()
+
+    def keep_awake(self, active):
+        """Windows must not fall asleep in a long meeting. The screen may still turn off."""
+        if sys.platform == "win32":
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if active else 0x80000000)
 
     def save_settings(self):
         data = {"handy": self.path.get(), "modele": self.model.get(), "micro": self.mic.get(),
                 "son": self.speaker.get(), "ia": self.assistant.provider,
-                "modele_ollama": self.assistant.model}
+                "modele_ollama": self.assistant.model,
+                "reunion": self.meeting_path.name if self.meeting_path else ""}
         try:
-            SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-            SETTINGS.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+            history.write_atomic(SETTINGS, json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8"))
         except OSError:
             pass  # Preferences only: never block a meeting for them.
 
@@ -785,6 +1196,10 @@ class Releve:
     def draw_trace(self):
         """One stroke per tick and per voice: Moi above the axis, Participants below."""
         if self.phase != "recording":
+            self.trace_after = None
+            return
+        if self.mini:  # Nothing to draw while this window is minimised.
+            self.trace_after = self.root.after(500, self.draw_trace)
             return
         middle, right, pitch = px(TRACE_HEIGHT / 2), self.trace_width, px(3)
         self.trace.move("trace", -pitch, 0)
@@ -803,7 +1218,7 @@ class Releve:
         self.trace.delete(*self.trace.find_enclosed(-px(9999), -px(99), 0, px(999)))
         if theme.motion:
             self.dot.configure(fg=mix(mix(RED, PAGE, .25), PRUSSIAN, .35 + .35 * math.sin(time.monotonic() * 3)))
-        self.root.after(50, self.draw_trace)
+        self.trace_after = self.root.after(50, self.draw_trace)
 
     def finish(self):
         if self.started is not None:
@@ -811,21 +1226,28 @@ class Releve:
             self.started = None
         self.phase = "finishing"
 
-    def insert_line(self, line):
+    @staticmethod
+    def line_parts(line, speech_tags):
+        source_tag = "Moi" if line.source == "Moi" else "Participants"
+        return (f"{stamp(line.start)}\t", ("time",), f" {line.source} ", (source_tag,), "\n", ("time",),
+                line.text + "\n", speech_tags, "\n", ("gap",))
+
+    def insert_line(self, line, animate=True):
+        line = replace(line, source=self.names.get(line.source, line.source))
         # Keep existing text and selection intact when Handy returns a passage late.
         position = bisect_right(self.lines, (line.start, line.source),
                                 key=lambda item: (item.start, item.source))
         mark = f"passage-{len(self.lines)}"
         index = self.text.index(self.line_marks[position] if position < len(self.lines) else "end-1c")
         follow = self.text.yview()[1] >= .999 and not self.text.tag_ranges("sel")
+        mini_view = self.mini_views[0] if self.mini else None
+        follow_mini = mini_view and mini_view.yview()[1] >= .999
         keep_view = not follow and self.text.compare(index, "<=", "@0,0")
         if keep_view:
             self.text.mark_set("lecture", "@0,0")
 
         self.text.configure(state="normal")
-        self.text.insert(index, f"{stamp(line.start)}\t", ("time",),
-                         f" {line.source} ", (line.source,), "\n", ("time",),
-                         line.text + "\n", ("speech", mark), "\n", ("gap",))
+        self.text.insert(index, *self.line_parts(line, ("speech", mark) if animate else ("speech",)))
         self.text.mark_set(mark, index)
         self.text.configure(state="disabled")
         self.line_marks.insert(position, mark)
@@ -838,7 +1260,8 @@ class Releve:
             else:
                 self.text.tag_delete(mark)
 
-        self.animate(mark, reveal, 450)
+        if animate:
+            self.animate(mark, reveal, 450)
         if self.query.get():
             self.find(0)
 
@@ -847,11 +1270,13 @@ class Releve:
         elif keep_view:
             self.text.yview("lecture")
             self.text.mark_unset("lecture")
+        if follow_mini:
+            mini_view.yview_moveto(1)
 
     def update_feedback(self):
         if self.feedback_timer is None:
             self.feedback.configure(
-                text=("Transcription exportée" if self.saved else "À exporter") if self.lines else "",
+                text=("Enregistré sur ce PC" if self.saved else "Enregistrement…") if self.lines else "",
                 fg=MUTED)
 
     def clear_feedback(self):
@@ -890,8 +1315,7 @@ class Releve:
         except OSError as exc:
             messagebox.showerror("Export impossible", str(exc), parent=self.root)
         else:
-            self.saved = True
-            self.report("Fichier enregistré")
+            self.report("Fichier exporté")
 
     def poll(self):
         changed = False
@@ -908,22 +1332,34 @@ class Releve:
             return
         if changed:
             self.update_actions()
+        if not self.saved and time.monotonic() >= self.save_due:
+            self.autosave()
         self.assistant.tick()
+        self.resume_update_check()
         if self.started is not None:
             self.duration = time.monotonic() - self.started
         self.set_clock()
-        self.root.after(100, self.poll)
+        self.update_mini()
+        self.poll_after = self.root.after(100, self.poll)
 
     def handle_event(self, kind, value):
         if kind == "suggestion":
             self.assistant.receive(*value)
+        elif kind == "loaded":
+            complete, result, error = value
+            complete(result, error)
         elif kind == "update":
             self.release = value
+        elif kind == "update_deferred":
+            self.update_deferred = True
+            self.resume_update_check()
         elif kind == "update_error":
             self.updating = False
             self.notice("La mise à jour n’a pas pu être installée.", value, self.audio_folder)
         elif kind == "updated":
             self.restart = True
+        elif kind == "model_progress":
+            self.model_progress = value
         elif kind == "models":
             self.model_loading = False
             self.model_error = ""
@@ -938,7 +1374,8 @@ class Releve:
                 self.restore_recovery_notice()
         elif kind == "model_error":
             self.model_loading = False
-            self.model_error = "Vérifie Handy.exe, puis réessaie."
+            self.model_error = ("Le modèle local n’est pas prêt. Clique sur Actualiser pour réessayer."
+                                if self.bundled else "Vérifie Handy.exe, puis réessaie.")
             self.models = {}
             self.model_box.configure(values=[])
             self.model.set("")
@@ -978,10 +1415,15 @@ class Releve:
             self.finish()
         elif kind == "done":
             self.phase = "idle"
+            self.resume_update_check()
             self.completed = True
             self.session = None
+            self.keep_awake(False)
             self.consent.set(False)
             self.assistant.auto.set(False)
+            if self.lines:
+                self.saved = False
+                self.save_due = 0.0
             self.show_speaking_time()
             if value:
                 self.error = self.error or "Certains extraits audio sont toujours disponibles."
@@ -993,11 +1435,18 @@ class Releve:
             messagebox.showinfo("Réunion en cours", "Arrête la réunion et attends la fin de la transcription avant de fermer.",
                                 parent=self.root)
             return
-        if not self.saved and not messagebox.askyesno(
-                "Fermer Relevé", "La transcription n’a pas été exportée. Fermer quand même ?", parent=self.root):
+        if self.updating:
+            return
+        if not self.autosave() and not messagebox.askyesno(
+                "Fermer Relevé", "La transcription n’est pas enregistrée. Fermer quand même ?", parent=self.root):
             return
         self.assistant.cancel()
         self.root.destroy()
+        if self.release:
+            try:
+                updater.install(self.release)
+            except Exception:
+                pass  # The next start downloads and tries again.
 
 
 class MeetingAssistant:
@@ -1008,6 +1457,7 @@ class MeetingAssistant:
         self.provider = ai.OFF
         self.model = ""
         self.context = ""
+        self.documents = []
         self.approved_provider = None
         self.auto = tk.BooleanVar(master=app.root, value=False)
         self.history = []
@@ -1080,17 +1530,11 @@ class MeetingAssistant:
 
     def configure(self):
         app = self.app
-        dialog = tk.Toplevel(app.root, padx=px(24), pady=px(20), bg=PAGE)
-        dialog.title("Contexte et IA")
-        dialog.transient(app.root)
-        dialog.minsize(px(460), px(400))
-        dialog.grab_set()
-
-        app.label(dialog, "Assistant", size=20, family=UI_STRONG, color=PRUSSIAN).pack(fill="x")
+        dialog = app.dialog("Contexte et IA", 460, 460)
         provider = tk.StringVar(dialog, value=self.provider)
         providers = ttk.Combobox(dialog, textvariable=provider, state="readonly",
                                  values=ai.PROVIDERS, font=(UI, 10))
-        providers.pack(fill="x", pady=(px(10), 0))
+        providers.pack(fill="x")
         model = tk.StringVar(dialog, value=self.model)
         model_field = tk.Frame(dialog, bg=PAGE)
         app.label(model_field, "Modèle Ollama", bg=PAGE).pack(side="left", padx=(0, px(8)))
@@ -1105,10 +1549,57 @@ class MeetingAssistant:
                           highlightthickness=px(1), highlightbackground=LINE, highlightcolor=PRUSSIAN)
         context.insert("1.0", self.context)
         context.pack(fill="both", expand=True)
+        documents = self.documents[:]
+        files = tk.Frame(dialog, bg=PAGE)
+        files.pack(fill="x", pady=(px(8), 0))
+        listed = app.label(files, size=9, color=MUTED, wraplength=px(230))
         error = app.label(dialog, color=RED, size=9, bg=PAGE, wraplength=px(410))
         error.pack(fill="x", pady=(px(4), 0))
         buttons = tk.Frame(dialog, bg=PAGE)
         buttons.pack(fill="x", pady=(px(8), 0))
+
+        def show_documents():
+            listed.configure(text=" · ".join(f"{d.name} ({d.pages} p.)" for d in documents) or "Aucun document")
+            app.enable(removing, bool(documents))
+
+        def add_documents():
+            paths = filedialog.askopenfilenames(parent=dialog, title="Ajouter des PDF", filetypes=[("PDF", "*.pdf")])
+            if not paths:
+                return
+            error.configure(text="")
+            listed.configure(text="Lecture des PDF…")
+            for button in (adding, removing, applying):
+                app.enable(button, False)
+
+            def loaded(found, failure):
+                if dialog.winfo_exists():
+                    documents.extend(found)
+                    error.configure(text=failure)
+                    for button in (adding, applying):
+                        app.enable(button, True)
+                    show_documents()
+
+            def read_documents():
+                found, failure = [], ""
+                for path in paths:
+                    try:
+                        found.append(read_pdf(path))
+                    except (OSError, ValueError) as exc:
+                        failure = failure or f"{Path(path).name} : {exc}"
+                app.events.put(("loaded", (loaded, found, failure)))
+
+            threading.Thread(target=read_documents, name="releve-pdf", daemon=True).start()
+
+        def remove_documents():
+            documents.clear()
+            show_documents()
+
+        adding = app.button(files, "Ajouter un PDF", add_documents, icon="folder")
+        adding.pack(side="left")
+        removing = app.button(files, "Retirer", remove_documents)
+        removing.pack(side="right")
+        listed.pack(side="left", fill="x", expand=True, padx=px(8))
+        show_documents()
 
         def update_provider(_=None):
             selection = provider.get()
@@ -1133,22 +1624,29 @@ class MeetingAssistant:
             if len(notes) > ai.CONTEXT_LIMIT:
                 error.configure(text=f"Le contexte peut contenir jusqu’à {ai.CONTEXT_LIMIT} caractères.")
                 return
-            if (self.provider, self.model, self.context) != (selection, selected_model, notes):
+            context_changed = (self.context, self.documents) != (notes, documents)
+            if context_changed or (self.provider, self.model) != (selection, selected_model):
                 self.auto.set(False)
                 self.cancel()
                 self.approved_provider = None
-                self.provider, self.model, self.context = selection, selected_model, notes
+                self.provider, self.model, self.context, self.documents = selection, selected_model, notes, documents
                 self.shown.clear()  # A new context deserves new answers.
                 self.show_placeholder()
                 self.set_status()
+                if context_changed:
+                    if not app.meeting:
+                        app.create_draft()
+                    app.saved = False
+                    app.autosave()
                 app.save_settings()
+                app.update_actions()
             dialog.destroy()
             self.tick()
 
         providers.bind("<<ComboboxSelected>>", update_provider)
-        app.button(buttons, "Appliquer", apply, kind="primary").pack(side="right")
+        applying = app.button(buttons, "Appliquer", apply, kind="primary")
+        applying.pack(side="right")
         app.button(buttons, "Annuler", dialog.destroy).pack(side="right", padx=(0, px(6)))
-        dialog.bind("<Escape>", lambda _: dialog.destroy())
         update_provider()
         if self.provider == ai.OFF:
             providers.focus_set()
@@ -1162,7 +1660,8 @@ class MeetingAssistant:
         if self.provider not in ai.CLOUD or self.provider == self.approved_provider:
             return True
         data = (f"Pour cette réunion, les demandes à {self.provider} envoient le contexte et la transcription : "
-                "les passages récents, ou le texte complet pour le bilan et les questions. "
+                "les passages récents, ou le texte complet pour le bilan et les questions, "
+                "et les extraits de tes PDF qui s’y rapportent. "
                 "Vérifier une affirmation lance une recherche web. L’audio reste sur ce PC.")
         if not messagebox.askokcancel("Partager avec " + self.provider, data, parent=self.app.root):
             return False
@@ -1188,11 +1687,12 @@ class MeetingAssistant:
                 button.pack(side="left", padx=(0, px(8)))
         # A click may replace an automatic request, never another click.
         ready = enabled and not (self.job and self.job_manual)
-        given = bool(self.given_text())
-        app.enable(self.idea_button, ready and bool(app.lines or self.context))
+        given = enabled and bool(self.given_text())
+        known = bool(app.lines or self.context or self.documents)
+        app.enable(self.idea_button, ready and known)
         app.enable(self.summary_button, ready and bool(app.lines))
         app.enable(self.report_button, ready)
-        app.enable(self.ask_button, ready and given and bool(app.lines or self.context))
+        app.enable(self.ask_button, ready and given and known)
         app.enable(self.rephrase_button, ready and given)
         app.enable(self.verify_button, ready and given)
 
@@ -1200,7 +1700,7 @@ class MeetingAssistant:
         if (self.visible and self.auto.get() and app.phase == "recording" and not self.job
                 and waited >= ai.QUESTION_INTERVAL and len(app.lines) != len(self.sent)):
             fresh = [line for line in app.lines if line not in self.sent]
-            asked = any(line.source == "Participants" and ai.is_question(line.text) for line in fresh)
+            asked = any(line.source != "Moi" and ai.is_question(line.text) for line in fresh)
             if asked or waited >= ai.AUTO_INTERVAL and sum(len(line.text) for line in fresh) >= ai.AUTO_MIN_CHARS:
                 self.suggest(manual=False)
 
@@ -1208,7 +1708,10 @@ class MeetingAssistant:
         """What the user typed, or else the passage selected in the transcript."""
         typed = self.entry.get().strip()
         if not typed and self.app.text.tag_ranges("sel"):
-            typed = self.app.text.get("sel.first", "sel.last")
+            text = self.app.text
+            limit = text.index("sel.first + 1000 chars")
+            end = limit if text.compare(limit, "<", "sel.last") else "sel.last"
+            typed = text.get("sel.first", end)
         return " ".join(typed.split())[:1000]
 
     def start(self, note, work, done, manual=True):
@@ -1258,9 +1761,10 @@ class MeetingAssistant:
         # The memory covers what was read: send the new passages and a little of what precedes.
         first = lines.index(fresh[0]) if fresh else len(lines)
         recent, _ = ai.transcript(lines[max(0, first - 4):], ai.RECENT_LIMIT)
+        documents = relevant(self.documents, recent or context, ai.DOCUMENTS_LIMIT)
 
         def work(provider, model, cancel):
-            data = ai.pack(mode="demande manuelle" if manual else "nouveaux échanges", contexte=context,
+            data = ai.pack(mode="demande manuelle" if manual else "nouveaux échanges", contexte=context, documents=documents,
                            memoire_precedente=memory, echanges_recents=recent,
                            deja_propose=[item.about or item.text for item in history[-12:]])
             return ai.parse_reply(ai.ask(provider, model, ai.SUGGEST, data, cancel), history, lines)
@@ -1314,7 +1818,9 @@ class MeetingAssistant:
 
     def discuss(self):
         question, lines = self.given_text(), self.app.lines[:]
-        if not question or not (lines or self.context):
+        if not question or not (lines or self.context or self.documents):
+            return
+        if self.reopen("Réponse", question):
             return
 
         def keep(text):
@@ -1322,36 +1828,52 @@ class MeetingAssistant:
             if self.entry.get().strip() == question:
                 self.entry.delete(0, "end")
 
-        self.write("Réponse", "Lecture de la transcription…", ai.DISCUSS, lines, lines, about=question, keep=keep,
-                   demande=question, echanges_precedents=self.turns[-3:])
+        keys = terms(question)
+        matches = [(len(keys & terms(line.text)), i) for i, line in enumerate(lines)]
+        chosen = set(range(max(0, len(lines) - 8), len(lines)))
+        for score, index in sorted(matches, reverse=True)[:16]:
+            if score:
+                chosen.update(range(max(0, index - 1), min(len(lines), index + 2)))
+        passages = [lines[index] for index in sorted(chosen)]
+        typed = bool(self.entry.get().strip())
+        self.write("Réponse", "Lecture des passages pertinents…", ai.DISCUSS, passages, passages,
+                   about=question, keep=keep, demande=question if typed else "Explique le passage sélectionné.",
+                   selection="" if typed else question, echanges_precedents=self.turns[-3:])
 
     def rephrase(self):
         idea = self.given_text()
-        self.write("À dire", "Reformulation…", ai.REPHRASE, self.app.lines[-4:], self.app.lines[:], say=True, demande=idea)
+        if idea and not self.reopen("À dire", idea):
+            typed = bool(self.entry.get().strip())
+            self.write("À dire", "Reformulation…", ai.REPHRASE, self.app.lines[-4:], self.app.lines[:],
+                       about=idea, say=True, demande=idea if typed else "Reformule le passage sélectionné.",
+                       selection="" if typed else idea)
 
     def write(self, label, note, instructions, passages, lines, *, about="", say=False, finish=None, keep=None, **data):
         """Ask for one text about some passages and add it to the feed."""
-        context = self.context
+        context, documents = self.context, self.documents[:]
 
         def work(provider, model, cancel):
             text, since = ai.transcript(passages, ai.FULL_LIMIT[provider])
-            answer = ai.ask(provider, model, instructions, ai.pack(contexte=context, transcription=text, **data), cancel)
+            references = relevant(documents, data.get("selection") or data.get("demande") or text[-4500:] or context,
+                                  ai.DOCUMENTS_LIMIT)
+            answer = ai.ask(provider, model, instructions,
+                            ai.pack(contexte=context, transcription=text, documents=references, **data), cancel)
             return finish(answer) if finish else ai.clean(answer, lines), since
 
         def done(result):
             text, since = result
             if since is not None:
-                text = f"Lu seulement depuis {stamp(since)}, limite du modèle local.\n{text}"
+                text = f"Transcription analysée à partir de {stamp(since)}.\n{text}"
             if keep:
                 keep(text)
-            self.shown[label] = self.publish(label, text, about=about, say=say), len(lines)
+            self.shown[label] = self.publish(label, text, about=about, say=say), len(lines), about
 
         self.start(note, work, done)
 
-    def reopen(self, label):
+    def reopen(self, label, about=None):
         """Show a result again when nothing was said since, instead of paying for it twice."""
-        mark, count = self.shown.get(label, ("", -1))
-        if count != len(self.app.lines):
+        mark, count, previous = self.shown.get(label, ("", -1, ""))
+        if count != len(self.app.lines) or about is not None and about != previous:
             return False
         self.text.yview(mark)
         return True
@@ -1403,6 +1925,8 @@ class MeetingAssistant:
         text.configure(height=min(max(3, needed), max(4, self.app.root.winfo_height() // px(95))))
         if follow:
             text.yview(mark)
+        if self.app.mini and len(self.app.mini_views) > 1:
+            self.app.mini_views[1].yview(mark)
         return mark
 
     def link(self, label, command):
@@ -1433,13 +1957,50 @@ class MeetingAssistant:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--releve-update"]:
+        updater.apply_update(*sys.argv[2:])
+        raise SystemExit(0)
+    if sys.argv[1:2] == ["--releve-probe"] and len(sys.argv) == 4:
+        report = Path(sys.argv[3])
+        try:
+            local = asr.BundledEngine(asr.prepare_model())
+            try:
+                local.warm_up()
+                transcript = local.transcribe(Path(sys.argv[2]))
+            finally:
+                local.close()
+            report.write_text(json.dumps({"text": transcript}, ensure_ascii=False), encoding="utf-8")
+        except Exception as exc:
+            report.write_text(json.dumps({"error": str(exc)}, ensure_ascii=False), encoding="utf-8")
+            raise SystemExit(1)
+        raise SystemExit(0)
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        # Handy and the IA clients need their own DLLs rather than the bundled ones.
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+        ctypes.windll.kernel32.CreateMutexW(None, False, "Releve-installation-active")
     theme.before_window()
     window = tk.Tk()
+    health = sys.argv[1:2] == ["--releve-health"]
+    if health:
+        if len(sys.argv) != 4 or sys.argv[3] not in ("0", "1") or not asr.LIBRARY.is_file():
+            raise SystemExit(1)
+        try:
+            asr.runtime()
+        except Exception:
+            raise SystemExit(1)
+        if sys.argv[3] == "0":
+            window.withdraw()
+            window.update_idletasks()
+            Path(sys.argv[2]).touch()
+            window.destroy()
+            raise SystemExit(0)
     try:
         application = Releve(window)
+        if health:
+            window.update_idletasks()
+            Path(sys.argv[2]).touch()
     except Exception as exc:  # pythonw has no console to show a startup failure.
-        messagebox.showerror("Relevé", f"Relevé n’a pas pu démarrer.\n\n{exc}", parent=window)
+        if not health:
+            messagebox.showerror("Relevé", f"Relevé n’a pas pu démarrer.\n\n{exc}", parent=window)
         sys.exit(1)
     window.mainloop()
-    if application.restart:
-        os.startfile(updater.FOLDER / "Lancer.bat")

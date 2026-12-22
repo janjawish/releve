@@ -49,6 +49,10 @@ ICONS = {
     "search": [(6.8 + 4.3 * math.cos(a * .5236), 6.8 + 4.3 * math.sin(a * .5236),
                 6.8 + 4.3 * math.cos((a + 1) * .5236), 6.8 + 4.3 * math.sin((a + 1) * .5236))
                for a in range(12)] + [(10, 10, 14, 14)],
+    "clock": [(8 + 5.8 * math.cos(a * .5236), 8 + 5.8 * math.sin(a * .5236),
+               8 + 5.8 * math.cos((a + 1) * .5236), 8 + 5.8 * math.sin((a + 1) * .5236))
+              for a in range(12)] + [(8, 4.5, 8, 8.2), (8, 8.2, 10.6, 9.8)],
+    "window": [(2, 3, 14, 3), (14, 3, 14, 13), (14, 13, 2, 13), (2, 13, 2, 3), (8, 8.5, 12, 8.5, 3)],
     "box": [(2.5, 2.5, 13.5, 2.5), (13.5, 2.5, 13.5, 13.5), (13.5, 13.5, 2.5, 13.5), (2.5, 13.5, 2.5, 2.5)],
     "logo": [(3, 5, 3, 8, 1.6), (6.3, 2.5, 6.3, 8, 1.6), (9.6, 6, 9.6, 12.5, 1.6), (13, 7, 13, 10, 1.6)],
 }
@@ -68,7 +72,7 @@ def mix(start: str, end: str, amount: float) -> str:
         for i in (1, 3, 5))
 
 
-def icon(name: str, color: str, *, size=16, ground="") -> tk.PhotoImage:
+def png(name: str, color: str, *, size=16, ground="") -> bytes:
     """Draw an antialiased stroke icon at the exact screen density."""
     unit = px(size) / 16
     rows = []
@@ -88,9 +92,12 @@ def icon(name: str, color: str, *, size=16, ground="") -> tk.PhotoImage:
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
-    return tk.PhotoImage(data=b"\x89PNG\r\n\x1a\n"
-                         + chunk(b"IHDR", struct.pack(">IIBBBBB", px(size), px(size), 8, 6, 0, 0, 0))
-                         + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", px(size), px(size), 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
+
+
+def icon(name: str, color: str, *, size=16, ground="") -> tk.PhotoImage:
+    return tk.PhotoImage(data=png(name, color, size=size, ground=ground))
 
 
 def before_window():

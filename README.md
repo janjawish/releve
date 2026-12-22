@@ -2,15 +2,15 @@
 
 **Tes réunions s'écrivent toutes seules, sur ton PC.** Relevé transcrit ce que tu dis et ce que tu entends dans Meet, Teams, Zoom ou Discord, sans robot invité dans l'appel et sans envoyer ta voix sur Internet.
 
-[**Télécharger pour Windows**](https://github.com/janjawish/releve/releases/latest/download/Releve.zip) · [Installation](#installation) · [Guide complet](LISEZ-MOI.md) · [Nouveautés](https://github.com/janjawish/releve/releases)
+[**Télécharger pour Windows**](https://github.com/janjawish/releve/releases/latest) · [Installation](#installation) · [Guide complet](LISEZ-MOI.md) · [Nouveautés](https://github.com/janjawish/releve/releases)
 
 ![Relevé pendant une réunion : la transcription, une question posée avec sa réponse, une contradiction et un fait à vérifier](docs/reunion.png)
 
 ## Pourquoi Relevé
 
-- **Ta voix reste chez toi.** L'audio est transcrit sur ton PC par [Handy](https://github.com/cjpais/Handy), puis effacé.
+- **Ta voix reste chez toi.** L'audio est transcrit sur ton PC par le [moteur utilisé par Handy](https://github.com/handy-computer/transcribe.cpp), puis effacé.
 - **Aucun robot dans l'appel.** Relevé écoute ton micro et la sortie son de Windows : il marche avec n'importe quelle application.
-- **Tu vois qui parle.** Un tracé en direct sépare ta voix de celle des participants, et te prévient si un micro est muet.
+- **Tu vois qui parle.** Les voix distantes sont distinguées et tu peux leur donner des noms.
 - **Rien à payer en plus.** Pas de compte Relevé ni de clé API. L'assistant, facultatif, passe par ton abonnement ChatGPT ou Claude, ou par un modèle local.
 
 ## Un assistant qui suit la conversation
@@ -32,32 +32,20 @@ Une décision ou une action sans passage source est écartée. Chaque horodatage
 
 ## Installation
 
-Il te faut Windows 10 ou 11, et une dizaine de minutes la première fois.
+Sur Windows 10 ou 11 x64, lance **Releve-Setup.exe**, **Releve-Portable.exe** ou extrais le ZIP puis lance l’exécutable. Python et le moteur de Handy sont inclus. Au premier démarrage, Relevé télécharge et vérifie le modèle de transcription (335 Mo). La transcription fonctionne ensuite hors ligne.
 
-**1. Installe Python et Handy** depuis PowerShell :
+**Mises à jour.** Les distributions signées téléchargent les nouvelles versions en arrière-plan. Relevé vérifie l’éditeur avant de mettre à jour l’exécutable à la fermeture. Le modèle et les réunions restent dans ton profil Windows.
 
-```powershell
-winget install -e --id Python.Python.3.12
-```
+## Code signing policy
 
-```powershell
-winget install -e --id cjpais.Handy
-```
-
-**2. Ouvre Handy** et télécharge un modèle qui comprend le français, par exemple Whisper Small.
-
-**3. Télécharge [Releve.zip](https://github.com/janjawish/releve/releases/latest/download/Releve.zip)**, décompresse-le dans un dossier à toi (pas `Program Files`) et double-clique sur `Lancer.bat`.
-
-Windows peut afficher un avertissement, car l'application n'est pas signée. Ensuite, choisis ton micro et la sortie son de l'appel, préviens les participants, et démarre.
-
-**Mises à jour :** Relevé te prévient au démarrage quand une version sort. Un clic sur **Mettre à jour** suffit, tes réglages sont conservés.
+Le projet sollicite une signature gratuite fournie par [SignPath.io](https://about.signpath.io/), avec un certificat de la [SignPath Foundation](https://signpath.org/). La signature de chaque version requiert une approbation manuelle. [Jan Jawish](https://github.com/janjawish), mainteneur du dépôt, assure la revue et l’approbation des publications. Le workflow vérifie les signatures avant la mise en ligne.
 
 ## Confidentialité
 
 | | Où ça va |
 |---|---|
 | Audio | Reste sur ton PC, effacé après transcription. Un extrait en échec est gardé en local pour que tu puisses le récupérer. |
-| Transcription | Reste en mémoire, jusqu'à ce que tu l'exportes. |
+| Transcription, contexte et passages PDF | Enregistrés avec chaque réunion dans ton historique, protégés par Windows pour ton compte. |
 | Assistant désactivé | Aucun texte n'est envoyé. |
 | Assistant Codex ou Claude Code | Le texte et ton contexte sont envoyés à OpenAI ou Anthropic, après ton accord à chaque réunion. |
 | Assistant Ollama | Tout reste sur ton PC, sans vérification web. |
@@ -66,13 +54,14 @@ Préviens toujours les participants : selon le pays, transcrire une réunion peu
 
 ## Bon à savoir
 
-- Le texte arrive par passages de 8 à 16 secondes, plus lentement sur un PC modeste.
-- Les voix distantes sont regroupées sous « Participants » : Relevé ne les distingue pas par personne.
+- **Historique** (Ctrl+O) retrouve une réunion ou un passage enregistré. **Fenêtre flottante** (Ctrl+M) garde le texte visible au-dessus de l’appel.
+- **Contexte et IA** accepte des PDF textuels. Le modèle reçoit les extraits qui correspondent à ta demande.
+- Le texte arrive par passages. Les voix qui se chevauchent peuvent être mal attribuées.
 - Un casque évite que la voix des autres revienne dans ton micro.
 
 ## Sous le capot
 
-Python et Tkinter, trois dépendances (NumPy, SciPy, PyAudioWPatch). Pour lancer les tests, après un premier démarrage :
+Python et Tkinter, NumPy, PyAudioWPatch, sherpa-onnx et pypdf. Pour lancer les tests, après un premier démarrage :
 
 ```powershell
 .venv\Scripts\python.exe -m unittest
