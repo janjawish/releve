@@ -182,7 +182,8 @@ jobs:
               throw "Signature invalide : $file"
             }
             $v = (Get-Item -LiteralPath $file).VersionInfo
-            if ($v.ProductName -ne 'Releve' -or $v.ProductVersion -ne $env:PE_VERSION -or $v.FileVersion -ne $env:PE_VERSION) {
+            # Inno Setup pads the version resource strings with spaces.
+            if ($v.ProductName.Trim() -ne 'Releve' -or $v.ProductVersion.Trim() -ne $env:PE_VERSION -or $v.FileVersion.Trim() -ne $env:PE_VERSION) {
               throw "Métadonnées PE inattendues : $file"
             }
           }
