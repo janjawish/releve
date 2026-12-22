@@ -56,19 +56,23 @@ class Files(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "win32", "Chiffrement Windows")
     def test_history_is_encrypted_and_survives_bad_files(self):
         meeting = history.Meeting("2026-12-21 14:00:00", 90, [Line("Claire", 1.5, 8, "Prénom : Zoé, prix 15 €", 4.0)],
-                                  {"Voix 1": "Claire"}, "Bilan")
+                                  {"Voix 1": "Claire"}, "Bilan", "Contexte confidentiel",
+                                  [Document("Projet.pdf", 1, ((1, "Note confidentielle"),))])
         with patch.object(history, "FOLDER", self.folder / "reunions"):
             self.assertEqual(history.everything(), [])
             path = history.FOLDER / "a.releve"
             history.save(path, meeting)
             data = path.read_bytes()
             self.assertNotIn(b"Claire", data)
+            self.assertNotIn(b"confidentiel", data)
             for name, content in (("b", data[:-9]), ("c", b""), ("d", history.protect(b"{}")), ("e", history.protect(b"[1]"))):
                 (history.FOLDER / f"{name}.releve").write_bytes(content)
             self.assertEqual(history.everything(), [(path, meeting)])
             with patch.object(history.os, "replace", side_effect=OSError), self.assertRaises(OSError):
                 history.save(path, history.Meeting("2027"))
             self.assertEqual(history.load(path), meeting)
+            path.write_bytes(history.protect(b'{"debut":"2026","duree":0,"noms":{},"lignes":[],"bilan":""}'))
+            self.assertEqual(history.load(path), history.Meeting("2026"))
 
     def test_pdf_passages(self):
         path = self.folder / "contrat.pdf"

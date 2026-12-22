@@ -37,7 +37,9 @@ SETTINGS = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Releve" / "regla
 TRACE_HEIGHT = 56
 MARGIN = 84  # Transcript margin that holds the timecodes.
 SAVE_SECONDS = 3
+UPDATE_SECONDS = 6 * 60 * 60
 SHORTCUTS = (("F9", "Démarrer ou arrêter la réunion"), ("Ctrl+F", "Rechercher dans la réunion"),
+             ("Ctrl+N", "Nouvelle réunion"),
              ("Ctrl+O", "Historique"), ("Ctrl+J", "Assistant"), ("Ctrl+M", "Fenêtre flottante"),
              ("Ctrl+S", "Exporter en .txt"), ("Ctrl+Maj+C", "Copier toute la transcription"), ("F1", "Cette aide"))
 
@@ -94,6 +96,7 @@ class Releve:
         self.active_sources = set()
         self.release = None
         self.update_deferred = False
+        self.next_update_check = 0.0
         self.updating = False
         self.restart = False
         self.animations = {}
@@ -123,12 +126,21 @@ class Releve:
             self.assistant.model = saved.get("modele_ollama", "")
             self.assistant.show_placeholder()
             self.assistant.set_status()
+        selected = saved.get("reunion", "")
+        if selected and Path(selected).name == selected and Path(selected).suffix == history.SUFFIX:
+            path = history.FOLDER / selected
+            try:
+                meeting = history.load(path)
+            except (OSError, ValueError, TypeError):
+                pass
+            else:
+                self.open_meeting(path, meeting)
         if self.capture_supported:
             self.refresh_devices()
             if self.path.get():
                 self.load_models()
         self.update_actions()
-        threading.Thread(target=self.check_update, daemon=True).start()
+        self.resume_update_check()
         threading.Thread(target=remove_old_audio, daemon=True).start()
         self.poll_after = self.root.after(100, self.poll)
 
@@ -255,6 +267,7 @@ class Releve:
         self.build_page(workspace)
         self.root.bind("<Map>", lambda event: self.close_mini() if event.widget is self.root else None)
         for key, command in (("<F9>", self.toggle), ("<Control-f>", self.open_search), ("<Control-o>", self.open_history),
+                             ("<Control-n>", self.new_meeting),
                              ("<Control-j>", self.toggle_assistant), ("<Control-m>", self.toggle_mini),
                              ("<Control-s>", self.export_file), ("<Control-Shift-C>", self.copy_text),
                              ("<F1>", self.show_shortcuts)):
@@ -342,6 +355,7 @@ class Releve:
         self.check.pack(fill="x")
         self.record = self.button(actions, "Démarrer la réunion", self.toggle, kind="primary", icon="record", bg=SIDE)
         self.record.pack(fill="x", pady=(px(6), px(4)))
+        self.new_button = self.button(actions, "Nouvelle réunion", self.new_meeting, bg=SIDE)
         self.guide = self.label(actions, color=MUTED, size=9, bg=SIDE, wraplength=px(260))
         self.guide.pack(fill="x")
 
@@ -623,11 +637,19 @@ class Releve:
             needle = fold(query.get().strip())
             for key, (_, meeting, texts) in meetings.items():
                 found = next((i for i, text in enumerate(texts) if needle in text), None)
-                if found is None:
+                context = meeting.context.splitlines()
+                if found is None and needle not in fold(meeting.context):
                     continue
-                line, begun = meeting.lines[found], meeting.begun
+                begun = meeting.begun
+                preview = next((text.strip() for text in context if text.strip()), "")
+                if found is not None and (needle or not preview):
+                    line = meeting.lines[found]
+                    preview = f"{line.source} : {line.text}"
+                if not preview and meeting.documents:
+                    preview = meeting.documents[0].name
                 table.insert("", "end", key, values=(f"{begun[8:10]}/{begun[5:7]}/{begun[:4]} {begun[11:16]}",
-                                                     stamp(meeting.seconds), f"{line.source} : {line.text}"))
+                                                     "Brouillon" if meeting.draft else stamp(meeting.seconds),
+                                                     preview or "Aucun passage"))
             rows = table.get_children()
             empty.configure(text="Chargement…" if loading else "" if rows else
                             "Aucun résultat" if meetings else "Aucune réunion enregistrée")
@@ -639,10 +661,10 @@ class Releve:
 
         def open_selected(_=None):
             if table.selection():
-                (path, meeting, _), words = meetings[table.selection()[0]], query.get().strip()
+                (path, meeting, texts), words = meetings[table.selection()[0]], query.get().strip()
                 dialog.destroy()
                 self.open_meeting(path, meeting)
-                if words:
+                if words and any(fold(words) in text for text in texts):
                     self.open_search()
                     self.query.set(words)
 
@@ -657,9 +679,9 @@ class Releve:
                     return
                 if meetings.pop(key)[0] == self.meeting_path:
                     self.clear_meeting()
-                    self.completed = False
                     self.show_speaking_time()
                     self.update_actions()
+                    self.save_settings()
                 show()
 
         opening = self.button(buttons, "Ouvrir", open_selected, kind="primary")
@@ -684,7 +706,7 @@ class Releve:
 
         def read_history():
             found = {str(path): (path, meeting, [fold(f"{line.source} {line.text}") for line in meeting.lines])
-                     for path, meeting in history.everything() if meeting.lines}
+                     for path, meeting in history.everything()}
             self.events.put(("loaded", (loaded, found, "")))
 
         threading.Thread(target=read_history, daemon=True).start()
@@ -694,12 +716,31 @@ class Releve:
         self.meeting, self.meeting_path = meeting, path
         self.show_lines(meeting.lines)
         self.names = meeting.names
+        self.assistant.context = meeting.context
+        self.assistant.documents = meeting.documents[:]
         self.assistant.report = meeting.report
         self.duration = meeting.seconds
-        self.completed = self.saved = True
+        self.completed = not meeting.draft
+        self.consent.set(False)
         self.text.yview_moveto(0)
         self.show_speaking_time()
         self.update_actions()
+        self.save_settings()
+
+    def create_draft(self):
+        self.meeting = history.Meeting(time.strftime("%Y-%m-%d %H:%M:%S"), draft=True)
+        name = f"{time.strftime('%Y-%m-%d-%H%M%S')}-{uuid4().hex}{history.SUFFIX}"
+        self.meeting_path = history.FOLDER / name
+
+    def new_meeting(self):
+        if self.phase != "idle" or self.updating or not self.autosave():
+            return
+        self.clear_meeting()
+        self.consent.set(False)
+        self.save_settings()
+        self.show_speaking_time()
+        self.update_actions()
+        self.assistant.configure()
 
     def show_lines(self, lines):
         self.lines = sorted(lines, key=lambda line: (line.start, line.source))
@@ -739,6 +780,7 @@ class Releve:
         self.trace.delete("trace")
         self.names = {}
         self.meeting = self.meeting_path = None
+        self.completed = False
         self.saved = True
         self.error = ""
         self.duration = 0
@@ -747,6 +789,8 @@ class Releve:
         self.clear_feedback()
         self.close_search()
         self.assistant.reset()
+        self.assistant.context = ""
+        self.assistant.documents = []
 
     def autosave(self):
         """Keep the history file current. False when the meeting only exists in memory."""
@@ -756,6 +800,7 @@ class Releve:
         meeting = self.meeting
         meeting.seconds = max(self.duration, max((line.end for line in self.lines), default=0))
         meeting.lines, meeting.names, meeting.report = self.lines, self.names, self.assistant.report
+        meeting.context, meeting.documents = self.assistant.context, self.assistant.documents[:]
         try:
             history.save(self.meeting_path, meeting)
         except OSError as exc:
@@ -840,8 +885,9 @@ class Releve:
             pass  # Offline or GitHub unavailable: the next start checks again.
 
     def resume_update_check(self):
-        if self.update_deferred and self.phase == "idle":
+        if self.phase == "idle" and not self.release and (self.update_deferred or time.monotonic() >= self.next_update_check):
             self.update_deferred = False
+            self.next_update_check = time.monotonic() + UPDATE_SECONDS
             threading.Thread(target=self.check_update, daemon=True).start()
 
     def install_update(self):
@@ -1005,6 +1051,7 @@ class Releve:
         if idle:
             blocker = self.start_hint()
             self.enable(self.record, not blocker)
+            self.record.configure(text="Démarrer une nouvelle réunion" if self.completed else "Démarrer la réunion")
             self.guide.configure(text=blocker or "Tout est prêt pour démarrer.")
             if self.completed and self.error:
                 status, color = "Terminée avec avertissement", mix(RED, PAGE, .45)
@@ -1031,6 +1078,11 @@ class Releve:
             self.setup.grid()
             self.mini_button.pack_forget()
             self.history_button.pack(side="right")
+            if self.meeting:
+                self.new_button.pack(fill="x", before=self.guide)
+            else:
+                self.new_button.pack_forget()
+            self.enable(self.new_button, not self.updating)
         else:
             self.setup.grid_remove()
             self.history_button.pack_forget()
@@ -1099,14 +1151,19 @@ class Releve:
             self.notice("Impossible de démarrer la réunion.", str(exc))
             return
 
-        self.save_settings()
         self.session = session
         self.phase = "starting"
         self.heard.clear()
         self.active_sources = {device.source for device in session.devices}
-        self.clear_meeting()
-        self.meeting = history.Meeting(time.strftime("%Y-%m-%d %H:%M:%S"))
-        self.meeting_path = history.FOLDER / f"{time.strftime('%Y-%m-%d-%H%M%S')}-{uuid4().hex}{history.SUFFIX}"
+        if self.meeting and self.meeting.draft:
+            self.assistant.reset()
+        else:
+            self.clear_meeting()
+            self.create_draft()
+        self.meeting.draft = False
+        self.saved = False
+        self.save_due = 0.0
+        self.save_settings()
         self.completed = False
         self.pending = 0
         self.failures = 0
@@ -1124,10 +1181,10 @@ class Releve:
     def save_settings(self):
         data = {"handy": self.path.get(), "modele": self.model.get(), "micro": self.mic.get(),
                 "son": self.speaker.get(), "ia": self.assistant.provider,
-                "modele_ollama": self.assistant.model}
+                "modele_ollama": self.assistant.model,
+                "reunion": self.meeting_path.name if self.meeting_path else ""}
         try:
-            SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-            SETTINGS.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+            history.write_atomic(SETTINGS, json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8"))
         except OSError:
             pass  # Preferences only: never block a meeting for them.
 
@@ -1278,6 +1335,7 @@ class Releve:
         if not self.saved and time.monotonic() >= self.save_due:
             self.autosave()
         self.assistant.tick()
+        self.resume_update_check()
         if self.started is not None:
             self.duration = time.monotonic() - self.started
         self.set_clock()
@@ -1566,7 +1624,8 @@ class MeetingAssistant:
             if len(notes) > ai.CONTEXT_LIMIT:
                 error.configure(text=f"Le contexte peut contenir jusqu’à {ai.CONTEXT_LIMIT} caractères.")
                 return
-            if (self.provider, self.model, self.context, self.documents) != (selection, selected_model, notes, documents):
+            context_changed = (self.context, self.documents) != (notes, documents)
+            if context_changed or (self.provider, self.model) != (selection, selected_model):
                 self.auto.set(False)
                 self.cancel()
                 self.approved_provider = None
@@ -1574,7 +1633,13 @@ class MeetingAssistant:
                 self.shown.clear()  # A new context deserves new answers.
                 self.show_placeholder()
                 self.set_status()
+                if context_changed:
+                    if not app.meeting:
+                        app.create_draft()
+                    app.saved = False
+                    app.autosave()
                 app.save_settings()
+                app.update_actions()
             dialog.destroy()
             self.tick()
 

@@ -234,6 +234,55 @@ class MeetingFlow(unittest.TestCase):
         self.assertEqual(len(window.lines), 5)
         self.assertEqual(self.errors, [])
 
+    def test_meeting_context_survives_restart_and_stays_with_its_meeting(self):
+        def enter_context(window, text):
+            dialog = self.dialog(window)
+            field = self.parts(dialog, tk.Text)[0]
+            self.assertEqual(field.get("1.0", "end-1c"), "")
+            field.insert("1.0", text)
+            self.press(dialog, "Appliquer")
+
+        self.handy.touch()
+        window = self.open()
+        window.assistant.configure()
+        enter_context(window, "Projet Désillusion")
+        first = window.meeting_path
+        self.assertTrue(history.load(first).draft)
+        self.assertNotIn("Désillusion", app.SETTINGS.read_text(encoding="utf-8"))
+        window.close()
+
+        window = self.open()
+        self.assertEqual(window.assistant.context, "Projet Désillusion")
+        self.assertEqual(window.meeting_path, first)
+        self.wait(window, lambda: window.models)
+        window.check.invoke()
+        window.record.invoke()
+        self.wait(window, lambda: window.phase == "recording")
+        self.assertEqual(window.meeting_path, first)
+        self.assertEqual(window.assistant.context, "Projet Désillusion")
+        window.stop.invoke()
+        self.wait(window, lambda: window.phase == "idle" and window.saved)
+        self.assertFalse(history.load(first).draft)
+
+        window.new_button.invoke()
+        enter_context(window, "Autre projet")
+        second = window.meeting_path
+        self.assertNotEqual(first, second)
+        window.close()
+
+        window = self.open()
+        self.assertEqual(window.assistant.context, "Autre projet")
+        window.open_history()
+        dialog = self.dialog(window)
+        table = self.parts(dialog, app.ttk.Treeview)[0]
+        self.wait(window, lambda: len(table.get_children()) == 2)
+        self.parts(dialog, app.ttk.Entry)[0].insert(0, "desillusion")
+        self.assertEqual(table.get_children(), (str(first),))
+        self.press(dialog, "Ouvrir")
+        self.assertEqual(window.assistant.context, "Projet Désillusion")
+        self.assertEqual(history.load(second).context, "Autre projet")
+        self.assertEqual(self.errors, [])
+
     def test_long_archive_marks_skip_embedded_newlines(self):
         window = self.open()
         lines = [Line("Voix 1", i * 5, i * 5 + 2, "Première ligne.\nDeuxième ligne.", 1.5)

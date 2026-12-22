@@ -8,6 +8,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from documents import Document
 from engine import Line
 
 FOLDER = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Releve" / "reunions"
@@ -22,6 +23,9 @@ class Meeting:
     lines: list[Line] = field(default_factory=list)
     names: dict[str, str] = field(default_factory=dict)
     report: str = ""
+    context: str = ""
+    documents: list[Document] = field(default_factory=list)
+    draft: bool = False
 
 
 class Blob(ctypes.Structure):
@@ -43,17 +47,23 @@ def protect(data: bytes, *, undo=False) -> bytes:
 
 
 def save(path: Path, meeting: Meeting):
-    """Replace the file in one step: a crash leaves the previous version, never half a file."""
     data = {"debut": meeting.begun, "duree": meeting.seconds, "noms": meeting.names, "bilan": meeting.report,
+            "contexte": meeting.context, "brouillon": meeting.draft,
+            "documents": [(doc.name, doc.pages, doc.passages) for doc in meeting.documents],
             "lignes": [(line.source, line.start, line.end, line.text, line.speech) for line in meeting.lines]}
-    path.parent.mkdir(parents=True, exist_ok=True)
     encrypted = protect(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     if len(encrypted) > MAX_BYTES:
-        raise OSError("Cette transcription dépasse la taille maximale de l’historique.")
+        raise OSError("Cette réunion dépasse la taille maximale de l’historique.")
+    write_atomic(path, encrypted)
+
+
+def write_atomic(path: Path, data: bytes):
+    """Keep the previous file intact until the new contents reach disk."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".ecriture-", dir=path.parent) as work:
         draft = Path(work) / path.name
         with draft.open("wb") as target:
-            target.write(encrypted)
+            target.write(data)
             target.flush()
             os.fsync(target.fileno())  # On the disk before it replaces the previous version.
         os.replace(draft, path)
@@ -70,7 +80,21 @@ def load(path: Path) -> Meeting:
             or not isinstance(data.get("duree"), (int, float)) or not isinstance(data.get("lignes"), list)
             or not isinstance(data.get("noms"), dict) or not isinstance(data.get("bilan"), str)):
         raise ValueError("Fichier de réunion illisible.")
-    return Meeting(data["debut"], data["duree"], [Line(*line) for line in data["lignes"]], data["noms"], data["bilan"])
+    context, draft, documents = data.get("contexte", ""), data.get("brouillon", False), data.get("documents", [])
+    if not isinstance(context, str) or not isinstance(draft, bool) or not isinstance(documents, list):
+        raise ValueError("Contexte de réunion illisible.")
+    attached = []
+    for name, pages, passages in documents:
+        if not isinstance(name, str) or not isinstance(pages, int) or not isinstance(passages, list):
+            raise ValueError("Document de réunion illisible.")
+        values = []
+        for page, text in passages:
+            if not isinstance(page, int) or not isinstance(text, str):
+                raise ValueError("Passage de document illisible.")
+            values.append((page, text))
+        attached.append(Document(name, pages, tuple(values)))
+    return Meeting(data["debut"], data["duree"], [Line(*line) for line in data["lignes"]],
+                   data["noms"], data["bilan"], context, attached, draft)
 
 
 def everything() -> list[tuple[Path, Meeting]]:

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 REPO = "janjawish/releve"
 INSTALLED = getattr(sys, "frozen", False)
 ASSET = "Releve-Portable.exe"

@@ -56,13 +56,17 @@ Le modèle de transcription est conservé dans `%LOCALAPPDATA%\Releve\modeles`, 
 - Pour économiser les tokens, Auto n’envoie que les nouveaux passages et une courte mémoire, et un résumé ou un bilan déjà fait est réaffiché tant que rien n’a changé. Les questions analysent des passages correspondant à la demande et les échanges récents. Le bilan reste la lecture la plus large.
 - Un modèle Ollama lit au plus 9 000 caractères : au-delà, Relevé indique à partir de quel moment il a lu.
 
-Relevé utilise la connexion enregistrée dans le client choisi, sans clé API. Avec Codex et Claude Code, il demande ton accord à chaque réunion avant d’envoyer du texte. L’audio reste sur le PC. Le contexte et les réponses restent en mémoire jusqu’à la fermeture, et tout sauf le contexte est effacé à chaque nouvelle réunion.
+Relevé utilise la connexion enregistrée dans le client choisi, sans clé API. Avec Codex et Claude Code, il demande ton accord à chaque réunion avant d’envoyer du texte. L’audio reste sur le PC.
+
+Clique sur **Appliquer** dans **Contexte et IA** pour enregistrer le contexte et les passages des PDF avec la réunion, même avant d’enregistrer l’audio. Relevé rouvre la dernière réunion utilisée au démarrage. **Nouvelle réunion** ouvre un contexte vide et l’**Historique** permet de retrouver une autre réunion par son contexte ou sa transcription. Les réunions sont chiffrées dans le profil Windows de ce PC.
 
 ## Mises à jour
 
 Les trois formats partagent la mise à jour par le portable signé. Relevé consulte GitHub Releases par HTTPS, vérifie la taille et le SHA-256 publiés, puis valide la signature Authenticode et l’empreinte du certificat éditeur intégrée à la compilation. Chaque version porte son numéro dans l’exécutable. Sans éditeur configuré ou en cas de signature invalide, la mise à jour est refusée.
 
-L’application prépare la mise à jour en dehors des réunions et remplace l’exécutable après la fermeture. Elle réutilise le modèle local et conserve l’historique et les réglages. Si la nouvelle version ne confirme pas son démarrage, l’ancienne est restaurée. L’exécutable est téléchargé en entier, avec réutilisation d’une copie locale déjà vérifiée.
+L’application cherche une mise à jour au démarrage et toutes les six heures en dehors des réunions. Elle prépare le téléchargement, puis remplace l’exécutable à la fermeture. Elle conserve le modèle local, les réunions, leur contexte et les réglages. Si la nouvelle version ne confirme pas son démarrage, l’ancienne est restaurée. L’exécutable est téléchargé en entier, avec réutilisation d’une copie locale déjà vérifiée.
+
+Si tu utilises un paquet de test non signé, installe une fois une version signée de Relevé depuis [GitHub Releases](https://github.com/janjawish/releve/releases). Les mises à jour suivantes arrivent directement sur chaque PC qui utilise la version signée.
 
 ### Construire et publier une version
 

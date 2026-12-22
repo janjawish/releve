@@ -45,7 +45,7 @@ Le projet sollicite une signature gratuite fournie par [SignPath.io](https://abo
 | | Où ça va |
 |---|---|
 | Audio | Reste sur ton PC, effacé après transcription. Un extrait en échec est gardé en local pour que tu puisses le récupérer. |
-| Transcription | Sauvegardée dans ton historique, protégée par Windows pour ton compte. |
+| Transcription, contexte et passages PDF | Enregistrés avec chaque réunion dans ton historique, protégés par Windows pour ton compte. |
 | Assistant désactivé | Aucun texte n'est envoyé. |
 | Assistant Codex ou Claude Code | Le texte et ton contexte sont envoyés à OpenAI ou Anthropic, après ton accord à chaque réunion. |
 | Assistant Ollama | Tout reste sur ton PC, sans vérification web. |
